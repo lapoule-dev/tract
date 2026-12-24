@@ -152,10 +152,10 @@ pub fn set_threading_panel_threshold(panels: usize) {
 /// product needs four times the count. It only ever adds threading on top of
 /// the panel gate.
 ///
-/// Default `2^21` on native targets; `usize::MAX` (off) on wasm, where the
+/// Default `2^19` on native targets; `usize::MAX` (off) on wasm, where the
 /// per-dispatch cost is an order of magnitude higher.
 static THREADING_MAC_THRESHOLD: AtomicUsize =
-    AtomicUsize::new(if cfg!(target_family = "wasm") { usize::MAX } else { 1 << 21 });
+    AtomicUsize::new(if cfg!(target_family = "wasm") { usize::MAX } else { 1 << 19 });
 
 /// Read the current MMM multiply-accumulate threshold for the rayon path.
 pub fn current_threading_mac_threshold() -> usize {
