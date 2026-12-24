@@ -12,13 +12,16 @@ use tract_linalg::mmm::{
     AsInputValue, EagerPackedInput, FusedSpec, MMMInputValue, MatMatMul, OutputStore,
     OutputStoreSpec, PackedMatrixStorage, PanelExtractInput, PanelExtractor,
 };
-use tract_linalg::multithread::Executor;
-use tract_linalg::multithread::multithread_tract_scope;
+use tract_linalg::multithread::{jobs_fill_executor, par_jobs};
 use tract_linalg::pack::PackedFormat;
 use tract_linalg::{BinOp, Scaler};
 use tract_smallvec::ToSmallVec;
 
 use super::ModePicker;
+
+/// The smallest output of one matmul of a batch, in items, for the batch to be spread over the
+/// threads: below, a matmul does not pay for its dispatch.
+const MIN_JOB_OUTPUT: usize = 4096;
 
 /// Track an output axis index across the removal of a unit axis. The removed
 /// axis can be the m or n axis itself, which is only ever unit-sized here: the
@@ -677,27 +680,18 @@ impl OptMatMul {
                 if let Some(ax) = self.c_n_axis {
                     looping_shape[ax] = 1;
                 }
-                let n_items = looping_shape.iter().product::<usize>();
-                if let Some(groups) = self.batch_groups(ctx, mmm, m, n, n_items) {
-                    let items: Vec<TVec<FusedSpec>> = indices(&*looping_shape)
-                        .into_iter()
-                        .map(|c_coords| {
-                            self.micro_ops
-                                .iter()
-                                .map(|o| o.resolve(&inputs, c_coords.slice(), &mut c, mmm, mode))
-                                .collect()
-                        })
-                        .collect();
-                    tract_linalg::multithread::par_ranges(items.len(), groups, |range| {
-                        let mut scratch = mmm.allocate_scratch_space();
-                        multithread_tract_scope(Executor::SingleThread, || {
-                            for uops in &items[range] {
-                                mmm.run_with_scratch_space(m, n, scratch.as_mut(), uops)
-                                    .context("In mmm.run_with_scratch_space")?;
-                            }
-                            Ok(())
-                        })
-                    })?;
+                let batches = looping_shape.iter().product::<usize>();
+                if m * n >= MIN_JOB_OUTPUT && jobs_fill_executor(batches) {
+                    let mut jobs: Vec<Vec<FusedSpec>> = Vec::with_capacity(batches);
+                    for c_coords in indices(&*looping_shape) {
+                        let coords = c_coords.slice();
+                        let ops = self.micro_ops.iter();
+                        jobs.push(
+                            ops.map(|op| op.resolve(&inputs, coords, &mut c, mmm, mode)).collect(),
+                        );
+                    }
+                    par_jobs(batches, |job| mmm.run(m, n, &jobs[job])).context("In mmm.run")?;
+                    drop(jobs);
                     return Ok(tvec!(c.into_tvalue()));
                 }
                 for c_coords in indices(&*looping_shape) {
