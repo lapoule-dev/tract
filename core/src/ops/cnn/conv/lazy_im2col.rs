@@ -250,9 +250,608 @@ impl TypedOp for LazyIm2Col {
     as_op!();
 }
 
-/// Lazy im2col for a single-batch float convolution with symbolic spatial dimensions.
-///
-/// Matrix packing candidates are fixed at preparation, and the actual spatial extent
+/// The narrowest panel gathered run by run where it is not one run.
+pub(crate) const MIN_POINTS_BY_RUNS: usize = 24;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LazyIm2colInput {
+    tensor: TValue,
+    im2col: Arc<LazyIm2colParams>,
+    /// The largest of `im2col.k_byte_offsets`.
+    k_max: isize,
+    /// A subset of `im2col.k_byte_offsets`, one offset per cache line of the input rows read
+    /// by a panel, in row order.
+    prefetch_offsets: Vec<isize>,
+    /// Number of panels ahead to prefetch the input rows read by a strided panel gather, zero
+    /// when panelling consecutive points or prefetch is off.
+    prefetch_panels: usize,
+    /// Per-group base byte offset added to every gather. For group g this is
+    /// `g * ci_per_group * c_stride * size_of(input)`. Zero for ungrouped convs.
+    group_offset_bytes: isize,
+}
+
+impl Display for LazyIm2colInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl Hash for LazyIm2colInput {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.tensor.as_bytes(), &self.im2col, self.group_offset_bytes).hash(state);
+    }
+}
+
+unsafe impl Send for LazyIm2colInput {}
+unsafe impl Sync for LazyIm2colInput {}
+
+impl LazyIm2colInput {
+    /// Whether the points of `n_range` are read from consecutive elements of the input.
+    fn is_run<T>(&self, n_range: &Range<isize>) -> bool {
+        self.run_step(n_range) == Some(size_of::<T>() as isize)
+    }
+
+    /// The byte step between the points of `n_range`, when it is the same all along.
+    fn run_step(&self, n_range: &Range<isize>) -> Option<isize> {
+        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let step = offsets.get(1)? - offsets[0];
+        offsets.windows(2).all(|pair| pair[1] - pair[0] == step).then_some(step)
+    }
+
+    /// Whether `len` bytes read from point `n` at the farthest row stay inside the input.
+    fn fits(&self, n: isize, len: usize) -> bool {
+        let start = self.group_offset_bytes + self.im2col.n_byte_offsets[n as usize] + self.k_max;
+        start >= 0 && start as usize + len <= self.tensor.len() * self.tensor.datum_type().size_of()
+    }
+
+    /// The gather of `R` consecutive elements, one vector load per row. Every byte offset is a
+    /// multiple of `size_of::<T>()`, so each row is `T`-aligned and read as a slice of the input:
+    /// an unaligned read would be assembled from single bytes on targets without fast
+    /// misaligned access (riscv64gc).
+    fn input_run<T: Datum + Copy, const R: usize>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n: isize,
+    ) {
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let ptr = ptr.wrapping_offset(self.im2col.n_byte_offsets[n as usize]);
+            let k_range = k_range.start as usize..k_range.end as usize;
+            for k_offset in &self.im2col.k_byte_offsets[k_range] {
+                let row = ptr.wrapping_offset(*k_offset) as *const T;
+                writer.write_slice(std::slice::from_raw_parts(row, R));
+            }
+        }
+    }
+
+    /// The gather of points cut in runs of consecutive elements, as a wide panel over several
+    /// rows of an image is: one copy per run and row.
+    fn input_runs<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n_range: Range<isize>,
+    ) {
+        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let runs: TVec<(isize, usize)> = offsets
+            .chunk_by(|a, b| b - a == size_of::<T>() as isize)
+            .map(|run| (run[0], run.len()))
+            .collect();
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let k_range = k_range.start as usize..k_range.end as usize;
+            for k_offset in &self.im2col.k_byte_offsets[k_range] {
+                for (n_offset, len) in &runs {
+                    let run = ptr.wrapping_offset(k_offset + n_offset) as *const T;
+                    writer.write_slice(std::slice::from_raw_parts(run, *len));
+                }
+            }
+        }
+    }
+
+    /// The gather of 8 points of 16-bit values two elements apart: each row is the even half
+    /// of 16 consecutive elements. The caller checks the last, odd element of the farthest row
+    /// stays inside the input.
+    fn input_run_2_x16<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n: isize,
+    ) {
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let ptr = ptr.wrapping_offset(self.im2col.n_byte_offsets[n as usize]);
+            let k_range = k_range.start as usize..k_range.end as usize;
+            let offsets = &self.im2col.k_byte_offsets[k_range];
+            let (chunks, rest) = offsets.as_chunks::<4>();
+            for chunk in chunks {
+                let rows = [
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[0]) as *const u16
+                    ),
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[1]) as *const u16
+                    ),
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[2]) as *const u16
+                    ),
+                    tract_linalg::pack::even_8_of_16_x16(
+                        ptr.wrapping_offset(chunk[3]) as *const u16
+                    ),
+                ];
+                for row in &rows {
+                    writer.write_slice(&*(row.as_ptr() as *const [T; 8]));
+                }
+            }
+            for k_offset in rest {
+                let row = tract_linalg::pack::even_8_of_16_x16(
+                    ptr.wrapping_offset(*k_offset) as *const u16
+                );
+                writer.write_slice(&*(row.as_ptr() as *const [T; 8]));
+            }
+        }
+    }
+
+    /// Prefetch the input rows read by the panel starting at point `mn_start`, when it is a
+    /// full interior panel whose every row address is inside the input.
+    fn prefetch_panel(&self, mn_start: usize) {
+        let r = self.im2col.packer.r;
+        let Some(mn_end) = mn_start.checked_add(r) else { return };
+        if mn_end > self.im2col.n_byte_offsets.len() {
+            return;
+        }
+        if !self.im2col.axis_tap_masks.is_empty() && !self.im2col.interior(mn_start..mn_end) {
+            return;
+        }
+        if !self.fits(mn_start as isize, 2) {
+            return;
+        }
+        let base_offset = self.group_offset_bytes + self.im2col.n_byte_offsets[mn_start];
+        unsafe {
+            let base = self.tensor.as_ptr_unchecked::<u8>().wrapping_offset(base_offset);
+            for &offset in &self.prefetch_offsets {
+                tract_linalg::pack::prefetch_l1(base.wrapping_offset(offset));
+            }
+        }
+    }
+
+    fn input_8n<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n: isize,
+    ) {
+        let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
+        let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let o1 = *n_byte_offsets.offset(n);
+            let o2 = *n_byte_offsets.offset(n + 1);
+            let o3 = *n_byte_offsets.offset(n + 2);
+            let o4 = *n_byte_offsets.offset(n + 3);
+            let o5 = *n_byte_offsets.offset(n + 4);
+            let o6 = *n_byte_offsets.offset(n + 5);
+            let o7 = *n_byte_offsets.offset(n + 6);
+            let o8 = *n_byte_offsets.offset(n + 7);
+            for k in k_range.start..k_range.end {
+                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
+                let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                let v2 = *(ptr.wrapping_offset(o2) as *const T);
+                let v3 = *(ptr.wrapping_offset(o3) as *const T);
+                let v4 = *(ptr.wrapping_offset(o4) as *const T);
+                let v5 = *(ptr.wrapping_offset(o5) as *const T);
+                let v6 = *(ptr.wrapping_offset(o6) as *const T);
+                let v7 = *(ptr.wrapping_offset(o7) as *const T);
+                let v8 = *(ptr.wrapping_offset(o8) as *const T);
+                writer.write(v1);
+                writer.write(v2);
+                writer.write(v3);
+                writer.write(v4);
+                writer.write(v5);
+                writer.write(v6);
+                writer.write(v7);
+                writer.write(v8);
+            }
+        }
+    }
+
+    fn input_6n<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n: isize,
+    ) {
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
+            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
+            let o1 = *n_byte_offsets.offset(n);
+            let o2 = *n_byte_offsets.offset(n + 1);
+            let o3 = *n_byte_offsets.offset(n + 2);
+            let o4 = *n_byte_offsets.offset(n + 3);
+            let o5 = *n_byte_offsets.offset(n + 4);
+            let o6 = *n_byte_offsets.offset(n + 5);
+            for k in k_range.start..k_range.end {
+                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
+                let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                let v2 = *(ptr.wrapping_offset(o2) as *const T);
+                let v3 = *(ptr.wrapping_offset(o3) as *const T);
+                let v4 = *(ptr.wrapping_offset(o4) as *const T);
+                let v5 = *(ptr.wrapping_offset(o5) as *const T);
+                let v6 = *(ptr.wrapping_offset(o6) as *const T);
+                writer.write(v1);
+                writer.write(v2);
+                writer.write(v3);
+                writer.write(v4);
+                writer.write(v5);
+                writer.write(v6);
+            }
+        }
+    }
+
+    fn input_4n<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n: isize,
+    ) {
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
+            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
+            let o1 = *n_byte_offsets.offset(n);
+            let o2 = *n_byte_offsets.offset(n + 1);
+            let o3 = *n_byte_offsets.offset(n + 2);
+            let o4 = *n_byte_offsets.offset(n + 3);
+            for k in k_range.start..k_range.end {
+                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
+                let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                let v2 = *(ptr.wrapping_offset(o2) as *const T);
+                let v3 = *(ptr.wrapping_offset(o3) as *const T);
+                let v4 = *(ptr.wrapping_offset(o4) as *const T);
+                writer.write(v1);
+                writer.write(v2);
+                writer.write(v3);
+                writer.write(v4);
+            }
+        }
+    }
+
+    fn input_2n<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n: isize,
+    ) {
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
+            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
+            let o1 = *n_byte_offsets.offset(n);
+            let o2 = *n_byte_offsets.offset(n + 1);
+            for k in k_range.start..k_range.end {
+                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
+                let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                let v2 = *(ptr.wrapping_offset(o2) as *const T);
+                writer.write(v1);
+                writer.write(v2);
+            }
+        }
+    }
+
+    fn write<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: std::ops::Range<isize>,
+        mn_range: std::ops::Range<isize>,
+    ) {
+        let mn_end = mn_range.end.min(self.im2col.n_byte_offsets.len() as isize);
+        let n_range = mn_range.start..mn_end;
+        if !self.im2col.axis_tap_masks.is_empty()
+            && !self.im2col.interior(n_range.start as usize..n_range.end as usize)
+        {
+            let mut masks = [0u64; 64];
+            let masks = &mut masks[..n_range.len()];
+            let points = n_range.start as usize..n_range.end as usize;
+            if point_tap_masks(&self.im2col.axis_tap_masks, self.im2col.taps, points, masks) {
+                if n_range.len() >= MIN_POINTS_BY_RUNS {
+                    return self.input_checked_runs(writer, k_range, n_range, masks);
+                }
+                return self.input_checked(writer, k_range, n_range, masks);
+            }
+        }
+        if size_of::<T>() == 2
+            && n_range.len() == 8
+            && self.run_step(&n_range) == Some(4)
+            && self.fits(n_range.start, 32)
+        {
+            return self.input_run_2_x16(writer, k_range, n_range.start);
+        }
+        if self.is_run::<T>(&n_range) {
+            match n_range.len() {
+                4 => return self.input_run::<T, 4>(writer, k_range, n_range.start),
+                6 => return self.input_run::<T, 6>(writer, k_range, n_range.start),
+                8 => return self.input_run::<T, 8>(writer, k_range, n_range.start),
+                16 => return self.input_run::<T, 16>(writer, k_range, n_range.start),
+                32 => return self.input_run::<T, 32>(writer, k_range, n_range.start),
+                48 => return self.input_run::<T, 48>(writer, k_range, n_range.start),
+                64 => return self.input_run::<T, 64>(writer, k_range, n_range.start),
+                _ => (),
+            }
+        }
+        if n_range.len() >= MIN_POINTS_BY_RUNS {
+            return self.input_runs(writer, k_range, n_range);
+        }
+        match n_range.len() {
+            8 => return self.input_8n(writer, k_range, n_range.start),
+            6 => return self.input_6n(writer, k_range, n_range.start),
+            4 => return self.input_4n(writer, k_range, n_range.start),
+            2 => return self.input_2n(writer, k_range, n_range.start),
+            _ => (),
+        }
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
+            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
+            for k in k_range.start..k_range.end {
+                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
+                let mut n = n_range.start;
+                while n + 8 <= n_range.end {
+                    let o1 = *n_byte_offsets.offset(n);
+                    let o2 = *n_byte_offsets.offset(n + 1);
+                    let o3 = *n_byte_offsets.offset(n + 2);
+                    let o4 = *n_byte_offsets.offset(n + 3);
+                    let o5 = *n_byte_offsets.offset(n + 4);
+                    let o6 = *n_byte_offsets.offset(n + 5);
+                    let o7 = *n_byte_offsets.offset(n + 6);
+                    let o8 = *n_byte_offsets.offset(n + 7);
+                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                    let v2 = *(ptr.wrapping_offset(o2) as *const T);
+                    let v3 = *(ptr.wrapping_offset(o3) as *const T);
+                    let v4 = *(ptr.wrapping_offset(o4) as *const T);
+                    let v5 = *(ptr.wrapping_offset(o5) as *const T);
+                    let v6 = *(ptr.wrapping_offset(o6) as *const T);
+                    let v7 = *(ptr.wrapping_offset(o7) as *const T);
+                    let v8 = *(ptr.wrapping_offset(o8) as *const T);
+                    writer.write(v1);
+                    writer.write(v2);
+                    writer.write(v3);
+                    writer.write(v4);
+                    writer.write(v5);
+                    writer.write(v6);
+                    writer.write(v7);
+                    writer.write(v8);
+                    n += 8;
+                }
+                while n + 6 <= n_range.end {
+                    let o1 = *n_byte_offsets.offset(n);
+                    let o2 = *n_byte_offsets.offset(n + 1);
+                    let o3 = *n_byte_offsets.offset(n + 2);
+                    let o4 = *n_byte_offsets.offset(n + 3);
+                    let o5 = *n_byte_offsets.offset(n + 4);
+                    let o6 = *n_byte_offsets.offset(n + 5);
+                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                    let v2 = *(ptr.wrapping_offset(o2) as *const T);
+                    let v3 = *(ptr.wrapping_offset(o3) as *const T);
+                    let v4 = *(ptr.wrapping_offset(o4) as *const T);
+                    let v5 = *(ptr.wrapping_offset(o5) as *const T);
+                    let v6 = *(ptr.wrapping_offset(o6) as *const T);
+                    writer.write(v1);
+                    writer.write(v2);
+                    writer.write(v3);
+                    writer.write(v4);
+                    writer.write(v5);
+                    writer.write(v6);
+                    n += 6;
+                }
+                while n + 4 <= n_range.end {
+                    let o1 = *n_byte_offsets.offset(n);
+                    let o2 = *n_byte_offsets.offset(n + 1);
+                    let o3 = *n_byte_offsets.offset(n + 2);
+                    let o4 = *n_byte_offsets.offset(n + 3);
+                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                    let v2 = *(ptr.wrapping_offset(o2) as *const T);
+                    let v3 = *(ptr.wrapping_offset(o3) as *const T);
+                    let v4 = *(ptr.wrapping_offset(o4) as *const T);
+                    writer.write(v1);
+                    writer.write(v2);
+                    writer.write(v3);
+                    writer.write(v4);
+                    n += 4;
+                }
+                while n < n_range.end {
+                    let o1 = *n_byte_offsets.offset(n);
+                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
+                    writer.write(v1);
+                    n += 1;
+                }
+            }
+        }
+    }
+}
+
+impl LazyIm2colInput {
+    /// The gather of a wide border panel: each tap's points are cut once in runs, either of
+    /// consecutive elements of the input or outside of it, then copied or zeroed run by run.
+    fn input_checked_runs<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n_range: Range<isize>,
+        masks: &[u64],
+    ) {
+        let taps = self.im2col.taps;
+        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let runs: Vec<TVec<(Option<isize>, usize)>> = (0..taps)
+            .map(|tap| {
+                let mut runs: TVec<(Option<isize>, usize)> = tvec!();
+                for (offset, mask) in offsets.iter().zip(masks) {
+                    let start = (mask & (1 << tap) != 0).then_some(*offset);
+                    match (runs.last_mut(), start) {
+                        (Some((None, len)), None) => *len += 1,
+                        (Some((Some(first), len)), Some(offset))
+                            if offset == *first + (*len * size_of::<T>()) as isize =>
+                        {
+                            *len += 1
+                        }
+                        _ => runs.push((start, 1)),
+                    }
+                }
+                runs
+            })
+            .collect();
+        let zeros = [T::default(); 64];
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            for k in k_range.start as usize..k_range.end as usize {
+                let ptr = ptr.wrapping_offset(self.im2col.k_byte_offsets[k]);
+                for (start, len) in &runs[k % taps] {
+                    writer.write_slice(match start {
+                        Some(offset) => std::slice::from_raw_parts(
+                            ptr.wrapping_offset(*offset) as *const T,
+                            *len,
+                        ),
+                        None => &zeros[..*len],
+                    });
+                }
+            }
+        }
+    }
+
+    /// The gather of a border panel: a tap outside the input writes zero. Most taps of a border
+    /// panel are inside the input for all of its points, so each tap's points are summed up
+    /// once and a fully inside tap row gathers without a per-element check.
+    fn input_checked<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n_range: Range<isize>,
+        masks: &[u64],
+    ) {
+        let taps = self.im2col.taps;
+        let n_offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let mut tap_inside = [true; 64];
+        for (t, inside) in tap_inside.iter_mut().enumerate().take(taps) {
+            *inside = masks.iter().all(|m| m & (1 << t) != 0);
+        }
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            for k in k_range {
+                let t = k as usize % taps;
+                let ptr =
+                    ptr.wrapping_offset(*self.im2col.k_byte_offsets.get_unchecked(k as usize));
+                if tap_inside[t] {
+                    let (chunks, rest) = n_offsets.as_chunks::<8>();
+                    for chunk in chunks {
+                        let v: [T; 8] =
+                            std::array::from_fn(|i| *(ptr.wrapping_offset(chunk[i]) as *const T));
+                        for v in v {
+                            writer.write(v);
+                        }
+                    }
+                    for offset in rest {
+                        writer.write(*(ptr.wrapping_offset(*offset) as *const T));
+                    }
+                } else {
+                    // An outside lane reads the zero below instead of its own address, so the
+                    // row keeps the branchless gather.
+                    let bit = 1u64 << t;
+                    let zero = T::default();
+                    let zero = &zero as *const T;
+                    let at = |i: usize| {
+                        if masks[i] & bit != 0 {
+                            ptr.wrapping_offset(n_offsets[i]) as *const T
+                        } else {
+                            zero
+                        }
+                    };
+                    let mut i = 0;
+                    while i + 8 <= n_offsets.len() {
+                        let v: [T; 8] = std::array::from_fn(|j| *at(i + j));
+                        for v in v {
+                            writer.write(v);
+                        }
+                        i += 8;
+                    }
+                    while i < n_offsets.len() {
+                        writer.write(*at(i));
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl MMMInputValue for LazyIm2colInput {
+    fn scratch_panel_buffer_layout(&self) -> Option<std::alloc::Layout> {
+        let k = self.im2col.k_byte_offsets.len();
+        Some(self.im2col.packer.single_panel_layout(k, self.tensor.datum_type().size_of()))
+    }
+
+    fn panel_bytes(&self, i: usize, buffer: Option<*mut u8>) -> TractResult<*const u8> {
+        Ok(dispatch_copy!(Self::do_panel(self.tensor.datum_type())(self, i, buffer)))
+    }
+
+    fn k(&self) -> usize {
+        self.im2col.k_byte_offsets.len()
+    }
+
+    fn mn(&self) -> usize {
+        self.im2col.n_byte_offsets.len()
+    }
+
+    fn format(&self) -> &dyn MMMInputFormat {
+        &*self.im2col
+    }
+
+    fn exotic_fact(&self) -> &dyn ExoticFact {
+        &*self.im2col
+    }
+    fn extract_at_mn_f16(&self, _mn: usize, _slice: &mut [f16]) -> TractResult<()> {
+        unimplemented!()
+    }
+    fn extract_at_mn_f32(&self, _mn: usize, _slice: &mut [f32]) -> TractResult<()> {
+        unimplemented!()
+    }
+}
+
+impl LazyIm2colInput {
+    fn do_panel<T: Datum + Copy>(&self, i: usize, buffer: Option<*mut u8>) -> *const u8 {
+        let r = self.im2col.packer.r;
+        let mn_start = i * r;
+        let mn_end = (mn_start + self.im2col.packer.r).min(self.im2col.n_byte_offsets.len());
+        let k = self.im2col.k_byte_offsets.len();
+        let mn_range = mn_start as isize..mn_end as isize;
+        let k_range = 0..k as isize;
+        let packed = buffer.unwrap();
+        if self.prefetch_panels > 0 {
+            let target = mn_start + self.prefetch_panels * r;
+            if target + r <= self.im2col.n_byte_offsets.len() {
+                self.prefetch_panel(target);
+            }
+        }
+        // SAFETY: `packed` is the scratch panel sized by `scratch_panel_buffer_layout`, one
+        // panel of the packer for this `k`.
+        if mn_range.len() == r && mn_start.is_multiple_of(r) {
+            let mut writer =
+                unsafe { self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T) };
+            self.write(&mut writer, k_range, mn_range);
+        } else {
+            let mut writer = unsafe {
+                self.im2col.packer.write_with_k_outer(
+                    packed as *mut T,
+                    k_range.len(),
+                    mn_range.len(),
+                )
+            };
+            self.write(&mut writer, k_range, mn_range);
+        }
+        packed
+    }
+}
+
 /// selects one. Each state retains only its last resolved geometry.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub(super) struct DynamicLazyIm2Col {
@@ -464,522 +1063,4 @@ impl TypedOp for DynamicLazyIm2Col {
     }
 
     as_op!();
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LazyIm2colInput {
-    tensor: TValue,
-    im2col: Arc<LazyIm2colParams>,
-    /// The largest of `im2col.k_byte_offsets`.
-    k_max: isize,
-    /// A subset of `im2col.k_byte_offsets`, one offset per cache line of the input rows read
-    /// by a panel, in row order.
-    prefetch_offsets: Vec<isize>,
-    /// Number of panels ahead to prefetch the input rows read by a strided panel gather, zero
-    /// when panelling consecutive points or prefetch is off.
-    prefetch_panels: usize,
-    /// Per-group base byte offset added to every gather. For group g this is
-    /// `g * ci_per_group * c_stride * size_of(input)`. Zero for ungrouped convs.
-    group_offset_bytes: isize,
-}
-
-impl Display for LazyIm2colInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl Hash for LazyIm2colInput {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.tensor.as_bytes(), &self.im2col, self.group_offset_bytes).hash(state);
-    }
-}
-
-unsafe impl Send for LazyIm2colInput {}
-unsafe impl Sync for LazyIm2colInput {}
-
-impl LazyIm2colInput {
-    /// Whether the points of `n_range` are read from consecutive elements of the input.
-    fn is_run<T>(&self, n_range: &Range<isize>) -> bool {
-        self.run_step(n_range) == Some(size_of::<T>() as isize)
-    }
-
-    /// The byte step between the points of `n_range`, when it is the same all along.
-    fn run_step(&self, n_range: &Range<isize>) -> Option<isize> {
-        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
-        let step = offsets.get(1)? - offsets[0];
-        offsets.windows(2).all(|pair| pair[1] - pair[0] == step).then_some(step)
-    }
-
-    /// Whether `len` bytes read from point `n` at the farthest row stay inside the input.
-    fn fits(&self, n: isize, len: usize) -> bool {
-        let start = self.group_offset_bytes + self.im2col.n_byte_offsets[n as usize] + self.k_max;
-        start >= 0 && start as usize + len <= self.tensor.len() * self.tensor.datum_type().size_of()
-    }
-
-    /// The gather of `R` consecutive elements, one vector load per row. Every byte offset is a
-    /// multiple of `size_of::<T>()`, so each row is `T`-aligned and read as a slice of the input:
-    /// an unaligned read would be assembled from single bytes on targets without fast
-    /// misaligned access (riscv64gc).
-    fn input_run<T: Datum + Copy, const R: usize>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: Range<isize>,
-        n: isize,
-    ) {
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            let ptr = ptr.wrapping_offset(self.im2col.n_byte_offsets[n as usize]);
-            let k_range = k_range.start as usize..k_range.end as usize;
-            for k_offset in &self.im2col.k_byte_offsets[k_range] {
-                let row = ptr.wrapping_offset(*k_offset) as *const T;
-                writer.write_slice(std::slice::from_raw_parts(row, R));
-            }
-        }
-    }
-
-    /// The gather of 8 points of 16-bit values two elements apart: each row is the even half
-    /// of 16 consecutive elements. The caller checks the last, odd element of the farthest row
-    /// stays inside the input.
-    fn input_run_2_x16<T: Datum + Copy>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: Range<isize>,
-        n: isize,
-    ) {
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            let ptr = ptr.wrapping_offset(self.im2col.n_byte_offsets[n as usize]);
-            let k_range = k_range.start as usize..k_range.end as usize;
-            let offsets = &self.im2col.k_byte_offsets[k_range];
-            let (chunks, rest) = offsets.as_chunks::<4>();
-            for chunk in chunks {
-                let rows = [
-                    tract_linalg::pack::even_8_of_16_x16(
-                        ptr.wrapping_offset(chunk[0]) as *const u16
-                    ),
-                    tract_linalg::pack::even_8_of_16_x16(
-                        ptr.wrapping_offset(chunk[1]) as *const u16
-                    ),
-                    tract_linalg::pack::even_8_of_16_x16(
-                        ptr.wrapping_offset(chunk[2]) as *const u16
-                    ),
-                    tract_linalg::pack::even_8_of_16_x16(
-                        ptr.wrapping_offset(chunk[3]) as *const u16
-                    ),
-                ];
-                for row in &rows {
-                    writer.write_slice(&*(row.as_ptr() as *const [T; 8]));
-                }
-            }
-            for k_offset in rest {
-                let row = tract_linalg::pack::even_8_of_16_x16(
-                    ptr.wrapping_offset(*k_offset) as *const u16
-                );
-                writer.write_slice(&*(row.as_ptr() as *const [T; 8]));
-            }
-        }
-    }
-
-    /// Prefetch the input rows read by the panel starting at point `mn_start`, when it is a
-    /// full interior panel whose every row address is inside the input.
-    fn prefetch_panel(&self, mn_start: usize) {
-        let r = self.im2col.packer.r;
-        let Some(mn_end) = mn_start.checked_add(r) else { return };
-        if mn_end > self.im2col.n_byte_offsets.len() {
-            return;
-        }
-        if !self.im2col.axis_tap_masks.is_empty() && !self.im2col.interior(mn_start..mn_end) {
-            return;
-        }
-        if !self.fits(mn_start as isize, 2) {
-            return;
-        }
-        let base_offset = self.group_offset_bytes + self.im2col.n_byte_offsets[mn_start];
-        unsafe {
-            let base = self.tensor.as_ptr_unchecked::<u8>().wrapping_offset(base_offset);
-            for &offset in &self.prefetch_offsets {
-                tract_linalg::pack::prefetch_l1(base.wrapping_offset(offset));
-            }
-        }
-    }
-
-    fn input_8n<T: Datum + Copy>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: Range<isize>,
-        n: isize,
-    ) {
-        let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
-        let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            let o1 = *n_byte_offsets.offset(n);
-            let o2 = *n_byte_offsets.offset(n + 1);
-            let o3 = *n_byte_offsets.offset(n + 2);
-            let o4 = *n_byte_offsets.offset(n + 3);
-            let o5 = *n_byte_offsets.offset(n + 4);
-            let o6 = *n_byte_offsets.offset(n + 5);
-            let o7 = *n_byte_offsets.offset(n + 6);
-            let o8 = *n_byte_offsets.offset(n + 7);
-            for k in k_range.start..k_range.end {
-                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
-                let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                let v2 = *(ptr.wrapping_offset(o2) as *const T);
-                let v3 = *(ptr.wrapping_offset(o3) as *const T);
-                let v4 = *(ptr.wrapping_offset(o4) as *const T);
-                let v5 = *(ptr.wrapping_offset(o5) as *const T);
-                let v6 = *(ptr.wrapping_offset(o6) as *const T);
-                let v7 = *(ptr.wrapping_offset(o7) as *const T);
-                let v8 = *(ptr.wrapping_offset(o8) as *const T);
-                writer.write(v1);
-                writer.write(v2);
-                writer.write(v3);
-                writer.write(v4);
-                writer.write(v5);
-                writer.write(v6);
-                writer.write(v7);
-                writer.write(v8);
-            }
-        }
-    }
-
-    fn input_6n<T: Datum + Copy>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: Range<isize>,
-        n: isize,
-    ) {
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
-            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
-            let o1 = *n_byte_offsets.offset(n);
-            let o2 = *n_byte_offsets.offset(n + 1);
-            let o3 = *n_byte_offsets.offset(n + 2);
-            let o4 = *n_byte_offsets.offset(n + 3);
-            let o5 = *n_byte_offsets.offset(n + 4);
-            let o6 = *n_byte_offsets.offset(n + 5);
-            for k in k_range.start..k_range.end {
-                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
-                let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                let v2 = *(ptr.wrapping_offset(o2) as *const T);
-                let v3 = *(ptr.wrapping_offset(o3) as *const T);
-                let v4 = *(ptr.wrapping_offset(o4) as *const T);
-                let v5 = *(ptr.wrapping_offset(o5) as *const T);
-                let v6 = *(ptr.wrapping_offset(o6) as *const T);
-                writer.write(v1);
-                writer.write(v2);
-                writer.write(v3);
-                writer.write(v4);
-                writer.write(v5);
-                writer.write(v6);
-            }
-        }
-    }
-
-    fn input_4n<T: Datum + Copy>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: Range<isize>,
-        n: isize,
-    ) {
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
-            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
-            let o1 = *n_byte_offsets.offset(n);
-            let o2 = *n_byte_offsets.offset(n + 1);
-            let o3 = *n_byte_offsets.offset(n + 2);
-            let o4 = *n_byte_offsets.offset(n + 3);
-            for k in k_range.start..k_range.end {
-                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
-                let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                let v2 = *(ptr.wrapping_offset(o2) as *const T);
-                let v3 = *(ptr.wrapping_offset(o3) as *const T);
-                let v4 = *(ptr.wrapping_offset(o4) as *const T);
-                writer.write(v1);
-                writer.write(v2);
-                writer.write(v3);
-                writer.write(v4);
-            }
-        }
-    }
-
-    fn input_2n<T: Datum + Copy>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: Range<isize>,
-        n: isize,
-    ) {
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
-            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
-            let o1 = *n_byte_offsets.offset(n);
-            let o2 = *n_byte_offsets.offset(n + 1);
-            for k in k_range.start..k_range.end {
-                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
-                let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                let v2 = *(ptr.wrapping_offset(o2) as *const T);
-                writer.write(v1);
-                writer.write(v2);
-            }
-        }
-    }
-
-    fn write<T: Datum + Copy>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: std::ops::Range<isize>,
-        mn_range: std::ops::Range<isize>,
-    ) {
-        let mn_end = mn_range.end.min(self.im2col.n_byte_offsets.len() as isize);
-        let n_range = mn_range.start..mn_end;
-        if !self.im2col.axis_tap_masks.is_empty()
-            && !self.im2col.interior(n_range.start as usize..n_range.end as usize)
-        {
-            let mut masks = [0u64; 64];
-            let masks = &mut masks[..n_range.len()];
-            let points = n_range.start as usize..n_range.end as usize;
-            if point_tap_masks(&self.im2col.axis_tap_masks, self.im2col.taps, points, masks) {
-                return self.input_checked(writer, k_range, n_range, masks);
-            }
-        }
-        if size_of::<T>() == 2
-            && n_range.len() == 8
-            && self.run_step(&n_range) == Some(4)
-            && self.fits(n_range.start, 32)
-        {
-            return self.input_run_2_x16(writer, k_range, n_range.start);
-        }
-        if self.is_run::<T>(&n_range) {
-            match n_range.len() {
-                4 => return self.input_run::<T, 4>(writer, k_range, n_range.start),
-                6 => return self.input_run::<T, 6>(writer, k_range, n_range.start),
-                8 => return self.input_run::<T, 8>(writer, k_range, n_range.start),
-                16 => return self.input_run::<T, 16>(writer, k_range, n_range.start),
-                _ => (),
-            }
-        }
-        match n_range.len() {
-            8 => return self.input_8n(writer, k_range, n_range.start),
-            6 => return self.input_6n(writer, k_range, n_range.start),
-            4 => return self.input_4n(writer, k_range, n_range.start),
-            2 => return self.input_2n(writer, k_range, n_range.start),
-            _ => (),
-        }
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            let k_byte_offsets = self.im2col.k_byte_offsets.as_ptr();
-            let n_byte_offsets = self.im2col.n_byte_offsets.as_ptr();
-            for k in k_range.start..k_range.end {
-                let ptr = ptr.wrapping_offset(*k_byte_offsets.offset(k));
-                let mut n = n_range.start;
-                while n + 8 <= n_range.end {
-                    let o1 = *n_byte_offsets.offset(n);
-                    let o2 = *n_byte_offsets.offset(n + 1);
-                    let o3 = *n_byte_offsets.offset(n + 2);
-                    let o4 = *n_byte_offsets.offset(n + 3);
-                    let o5 = *n_byte_offsets.offset(n + 4);
-                    let o6 = *n_byte_offsets.offset(n + 5);
-                    let o7 = *n_byte_offsets.offset(n + 6);
-                    let o8 = *n_byte_offsets.offset(n + 7);
-                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                    let v2 = *(ptr.wrapping_offset(o2) as *const T);
-                    let v3 = *(ptr.wrapping_offset(o3) as *const T);
-                    let v4 = *(ptr.wrapping_offset(o4) as *const T);
-                    let v5 = *(ptr.wrapping_offset(o5) as *const T);
-                    let v6 = *(ptr.wrapping_offset(o6) as *const T);
-                    let v7 = *(ptr.wrapping_offset(o7) as *const T);
-                    let v8 = *(ptr.wrapping_offset(o8) as *const T);
-                    writer.write(v1);
-                    writer.write(v2);
-                    writer.write(v3);
-                    writer.write(v4);
-                    writer.write(v5);
-                    writer.write(v6);
-                    writer.write(v7);
-                    writer.write(v8);
-                    n += 8;
-                }
-                while n + 6 <= n_range.end {
-                    let o1 = *n_byte_offsets.offset(n);
-                    let o2 = *n_byte_offsets.offset(n + 1);
-                    let o3 = *n_byte_offsets.offset(n + 2);
-                    let o4 = *n_byte_offsets.offset(n + 3);
-                    let o5 = *n_byte_offsets.offset(n + 4);
-                    let o6 = *n_byte_offsets.offset(n + 5);
-                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                    let v2 = *(ptr.wrapping_offset(o2) as *const T);
-                    let v3 = *(ptr.wrapping_offset(o3) as *const T);
-                    let v4 = *(ptr.wrapping_offset(o4) as *const T);
-                    let v5 = *(ptr.wrapping_offset(o5) as *const T);
-                    let v6 = *(ptr.wrapping_offset(o6) as *const T);
-                    writer.write(v1);
-                    writer.write(v2);
-                    writer.write(v3);
-                    writer.write(v4);
-                    writer.write(v5);
-                    writer.write(v6);
-                    n += 6;
-                }
-                while n + 4 <= n_range.end {
-                    let o1 = *n_byte_offsets.offset(n);
-                    let o2 = *n_byte_offsets.offset(n + 1);
-                    let o3 = *n_byte_offsets.offset(n + 2);
-                    let o4 = *n_byte_offsets.offset(n + 3);
-                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                    let v2 = *(ptr.wrapping_offset(o2) as *const T);
-                    let v3 = *(ptr.wrapping_offset(o3) as *const T);
-                    let v4 = *(ptr.wrapping_offset(o4) as *const T);
-                    writer.write(v1);
-                    writer.write(v2);
-                    writer.write(v3);
-                    writer.write(v4);
-                    n += 4;
-                }
-                while n < n_range.end {
-                    let o1 = *n_byte_offsets.offset(n);
-                    let v1 = *(ptr.wrapping_offset(o1) as *const T);
-                    writer.write(v1);
-                    n += 1;
-                }
-            }
-        }
-    }
-}
-
-impl LazyIm2colInput {
-    /// The gather of a border panel: a tap outside the input writes zero. Most taps of a border
-    /// panel are inside the input for all of its points, so each tap's points are summed up
-    /// once and a fully inside tap row gathers without a per-element check.
-    fn input_checked<T: Datum + Copy>(
-        &self,
-        writer: &mut impl PackingWriter<T>,
-        k_range: Range<isize>,
-        n_range: Range<isize>,
-        masks: &[u64],
-    ) {
-        let taps = self.im2col.taps;
-        let n_offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
-        let mut tap_inside = [true; 64];
-        for (t, inside) in tap_inside.iter_mut().enumerate().take(taps) {
-            *inside = masks.iter().all(|m| m & (1 << t) != 0);
-        }
-        unsafe {
-            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
-            for k in k_range {
-                let t = k as usize % taps;
-                let ptr =
-                    ptr.wrapping_offset(*self.im2col.k_byte_offsets.get_unchecked(k as usize));
-                if tap_inside[t] {
-                    let (chunks, rest) = n_offsets.as_chunks::<8>();
-                    for chunk in chunks {
-                        let v: [T; 8] =
-                            std::array::from_fn(|i| *(ptr.wrapping_offset(chunk[i]) as *const T));
-                        for v in v {
-                            writer.write(v);
-                        }
-                    }
-                    for offset in rest {
-                        writer.write(*(ptr.wrapping_offset(*offset) as *const T));
-                    }
-                } else {
-                    // An outside lane reads the zero below instead of its own address, so the
-                    // row keeps the branchless gather.
-                    let bit = 1u64 << t;
-                    let zero = T::default();
-                    let zero = &zero as *const T;
-                    let at = |i: usize| {
-                        if masks[i] & bit != 0 {
-                            ptr.wrapping_offset(n_offsets[i]) as *const T
-                        } else {
-                            zero
-                        }
-                    };
-                    let mut i = 0;
-                    while i + 8 <= n_offsets.len() {
-                        let v: [T; 8] = std::array::from_fn(|j| *at(i + j));
-                        for v in v {
-                            writer.write(v);
-                        }
-                        i += 8;
-                    }
-                    while i < n_offsets.len() {
-                        writer.write(*at(i));
-                        i += 1;
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl MMMInputValue for LazyIm2colInput {
-    fn scratch_panel_buffer_layout(&self) -> Option<std::alloc::Layout> {
-        let k = self.im2col.k_byte_offsets.len();
-        Some(self.im2col.packer.single_panel_layout(k, self.tensor.datum_type().size_of()))
-    }
-
-    fn panel_bytes(&self, i: usize, buffer: Option<*mut u8>) -> TractResult<*const u8> {
-        Ok(dispatch_copy!(Self::do_panel(self.tensor.datum_type())(self, i, buffer)))
-    }
-
-    fn k(&self) -> usize {
-        self.im2col.k_byte_offsets.len()
-    }
-
-    fn mn(&self) -> usize {
-        self.im2col.n_byte_offsets.len()
-    }
-
-    fn format(&self) -> &dyn MMMInputFormat {
-        &*self.im2col
-    }
-
-    fn exotic_fact(&self) -> &dyn ExoticFact {
-        &*self.im2col
-    }
-    fn extract_at_mn_f16(&self, _mn: usize, _slice: &mut [f16]) -> TractResult<()> {
-        unimplemented!()
-    }
-    fn extract_at_mn_f32(&self, _mn: usize, _slice: &mut [f32]) -> TractResult<()> {
-        unimplemented!()
-    }
-}
-
-impl LazyIm2colInput {
-    fn do_panel<T: Datum + Copy>(&self, i: usize, buffer: Option<*mut u8>) -> *const u8 {
-        let r = self.im2col.packer.r;
-        let mn_start = i * r;
-        let mn_end = (mn_start + self.im2col.packer.r).min(self.im2col.n_byte_offsets.len());
-        let k = self.im2col.k_byte_offsets.len();
-        let mn_range = mn_start as isize..mn_end as isize;
-        let k_range = 0..k as isize;
-        let packed = buffer.unwrap();
-        if self.prefetch_panels > 0 {
-            let target = mn_start + self.prefetch_panels * r;
-            if target + r <= self.im2col.n_byte_offsets.len() {
-                self.prefetch_panel(target);
-            }
-        }
-        // SAFETY: `packed` is the scratch panel sized by `scratch_panel_buffer_layout`, one
-        // panel of the packer for this `k`.
-        if mn_range.len() == r && mn_start.is_multiple_of(r) {
-            let mut writer =
-                unsafe { self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T) };
-            self.write(&mut writer, k_range, mn_range);
-        } else {
-            let mut writer = unsafe {
-                self.im2col.packer.write_with_k_outer(
-                    packed as *mut T,
-                    k_range.len(),
-                    mn_range.len(),
-                )
-            };
-            self.write(&mut writer, k_range, mn_range);
-        }
-        packed
-    }
 }
