@@ -1,7 +1,7 @@
 use tract_nnef::internal::*;
 use tract_nnef::ser::datum_type;
 use tract_nnef::tract_core::tract_linalg::multithread::par_chunks_mut;
-use tract_nnef::tract_core::tract_linalg::routines::selective_step_f32;
+use tract_nnef::tract_core::tract_linalg::state_space::selective_step;
 
 use super::cast_f32::{from_f32, to_f32_vec};
 
@@ -126,10 +126,7 @@ impl EvalOp for Mamba2Recurrent {
             .chunks_mut((head_dim * d_state).max(1))
             .zip(by_head.chunks_mut((s_len * head_dim).max(1)))
             .collect();
-        let selective_step = selective_step_f32();
-        // A single step is too short to pay for a launch.
-        let work = if s_len > 1 { x.len() * d_state } else { 0 };
-        par_chunks_mut(&mut parts, 1, work, |first, parts| {
+        par_chunks_mut(&mut parts, 1, x.len() * d_state, |first, parts| {
             for (ix, (state, output)) in parts.iter_mut().enumerate() {
                 let (bi, h) = ((first + ix) / heads, (first + ix) % heads);
                 for si in 0..s_len {
