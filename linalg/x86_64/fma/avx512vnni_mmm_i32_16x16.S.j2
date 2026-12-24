@@ -852,6 +852,7 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
 
     mov rsp, rbp
     pop rbp
+    vzeroupper
     ret
 
 // ---- Read-only data (RIP-relative) ---------------------------------------
