@@ -279,6 +279,19 @@ impl Expansion for DynamicQuantizeLinear {
     }
 }
 
+#[inline(always)]
+fn dynamic_quantize_linear_f32_u8(x: f32, scale: f32, zero_point: u8) -> u8 {
+    // Next to 1.5 * 2^23 an f32 has no fraction: adding it rounds the ties to even as
+    // `round_ties_even` does, and leaves the integer in the low bits. On x86-64 without SSE4.1, the
+    // default target, `round_ties_even` is a call to libm, and a cast to i32 is not vectorised.
+    const SHIFT: f32 = 12_582_912.;
+    let x = x / scale;
+    // Values further away end up at the same bound of u8. A NaN gives the zero point.
+    let x = if x.is_nan() { 0. } else { x.clamp(-256., 256.) };
+    let rounded = (x + SHIFT).to_bits() as i32 - SHIFT.to_bits() as i32;
+    (rounded + zero_point as i32).clamp(u8::MIN as i32, u8::MAX as i32) as u8
+}
+
 fn dynamic_quantize_linear_u8(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
     QUANTIZE_U8_F32.best_here()(xs, ys, scale, zero_point);
 }
@@ -380,6 +393,22 @@ mod tests {
             let (scale, zero_point) = scale_and_zero_point(v);
             assert!((scale - scale_ok).abs() < epsilon);
             assert_eq!(zero_point, *zero_point_ok);
+        }
+    }
+
+    #[test]
+    fn dynamic_quantize_linear_f32_u8_rounds_ties_to_even() {
+        let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 1e30, -1e30];
+        let quarters = (-2400..2400).map(|i| i as f32 * 0.25);
+        for x in quarters.chain(specials) {
+            for scale in [0.31, 1.0, 0.007] {
+                for zero_point in [0u8, 1, 127, 128, 255] {
+                    let expected = ((x / scale).round_ties_even() as i32 as i64 + zero_point as i64)
+                        .clamp(0, 255) as u8;
+                    let found = dynamic_quantize_linear_f32_u8(x, scale, zero_point);
+                    assert_eq!(found, expected, "x {x} scale {scale} zero point {zero_point}");
+                }
+            }
         }
     }
 
