@@ -1,6 +1,7 @@
 use crate::model::{OnnxOpRegister, ParsingContext, optional_inputs};
 use crate::pb::NodeProto;
 use tract_core::ops::cast::cast;
+use tract_core::tract_linalg::multithread::par_chunks_mut;
 use tract_hir::internal::*;
 use tract_hir::ops::quant::*;
 use tract_hir::tract_core::tract_linalg::routines::QUANTIZE_U8_F32;
@@ -292,13 +293,65 @@ fn dynamic_quantize_linear_f32_u8(x: f32, scale: f32, zero_point: u8) -> u8 {
     (rounded + zero_point as i32).clamp(u8::MIN as i32, u8::MAX as i32) as u8
 }
 
-fn dynamic_quantize_linear_u8(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
-    QUANTIZE_U8_F32.best_here()(xs, ys, scale, zero_point);
+fn dynamic_quantize_linear_u8(
+    scale: f32,
+    zero_point: u8,
+    xs: &[f32],
+    ys: &mut [u8],
+) -> TractResult<()> {
+    par_chunks_mut(ys, 1, xs.len(), |first, ys| {
+        xs[first..]
+            .iter()
+            .zip(ys.iter_mut())
+            .for_each(|(x, y)| *y = dynamic_quantize_linear_f32_u8(*x, scale, zero_point));
+        Ok(())
+    })
 }
 
-fn scale_and_zero_point(xs: &[f32]) -> (f32, u8) {
-    let (min, max) = RANGE_WITH_ZERO_F32.best_here()(xs);
+/// [`min_max_with_zero`], piece by piece across the threads. Min and max do not depend on how
+/// `xs` is cut.
+fn par_min_max_with_zero(xs: &[f32]) -> TractResult<(f32, f32)> {
+    const PIECE: usize = 16384;
+    let mut found = vec![(0f32, 0f32); xs.len().div_ceil(PIECE)];
+    par_chunks_mut(&mut found, 1, xs.len(), |first, found| {
+        for (ix, found) in found.iter_mut().enumerate() {
+            let start = (first + ix) * PIECE;
+            *found = min_max_with_zero(&xs[start..(start + PIECE).min(xs.len())]);
+        }
+        Ok(())
+    })?;
+    Ok(found.iter().fold((0f32, 0f32), |(min, max), (lo, hi)| {
+        (if *lo < min { *lo } else { min }, if *hi > max { *hi } else { max })
+    }))
+}
 
+/// The min and max of `xs` together with 0, which the quantized range must include.
+///
+/// Folded in sixteen independent lanes so the loop carries no element-to-element dependency.
+/// Each lane keeps the compare-and-select `if v < acc { v } else { acc }`: a NaN never replaces
+/// a lane and -0.0 never replaces the +0.0 seed, so the result matches a single scalar fold.
+fn min_max_with_zero(xs: &[f32]) -> (f32, f32) {
+    const LANES: usize = 16;
+    let mut lo = [0f32; LANES];
+    let mut hi = [0f32; LANES];
+    let mut chunks = xs.chunks_exact(LANES);
+    for c in &mut chunks {
+        for ((l, h), &v) in lo.iter_mut().zip(hi.iter_mut()).zip(c) {
+            *l = if v < *l { v } else { *l };
+            *h = if v > *h { v } else { *h };
+        }
+    }
+    let (mut min, mut max) = (0f32, 0f32);
+    for &v in lo.iter().chain(chunks.remainder()) {
+        min = if v < min { v } else { min };
+    }
+    for &v in hi.iter().chain(chunks.remainder()) {
+        max = if v > max { v } else { max };
+    }
+    (min, max)
+}
+
+fn scale_and_zero_point((min, max): (f32, f32)) -> (f32, u8) {
     // quantize range
     let min_t = u8::MIN as f32;
     let max_t = u8::MAX as f32;
@@ -341,7 +394,7 @@ impl EvalOp for DynamicQuantizeLinearU8 {
         let input = &inputs[0];
         let input = input.cast_to::<f32>()?;
         let (scale, zero_point) =
-            scale_and_zero_point(input.try_as_plain_ram()?.as_slice::<f32>()?);
+            scale_and_zero_point(par_min_max_with_zero(input.try_as_plain_ram()?.as_slice()?)?);
 
         let mut dst = unsafe { Tensor::uninitialized_dt(u8::datum_type(), input.shape())? };
         // We cannot use quantize_linear_u8 here because it does `x * scale.recip()`
@@ -351,7 +404,7 @@ impl EvalOp for DynamicQuantizeLinearU8 {
             zero_point,
             input.try_as_plain_ram()?.as_slice::<f32>()?,
             dst.try_as_plain_ram_mut()?.as_slice_mut::<u8>()?,
-        );
+        )?;
 
         let quantized_tensor = dst.into_tvalue();
         let scale_tensor = tensor0(scale).into();
@@ -390,7 +443,7 @@ mod tests {
 
         let epsilon = 0.00000001;
         for (v, scale_ok, zero_point_ok) in &data {
-            let (scale, zero_point) = scale_and_zero_point(v);
+            let (scale, zero_point) = scale_and_zero_point(min_max_with_zero(v));
             assert!((scale - scale_ok).abs() < epsilon);
             assert_eq!(zero_point, *zero_point_ok);
         }
@@ -425,7 +478,8 @@ mod tests {
 
         for (v, quantized_ok) in &data {
             let v = arr1(v).into_dyn();
-            let (scale, zero_point) = scale_and_zero_point(v.as_slice().unwrap());
+            let (scale, zero_point) =
+                scale_and_zero_point(min_max_with_zero(v.as_slice().unwrap()));
 
             // same shape of v but with u8 type, values will be overwritten
             let mut quantized = v.mapv(|_| 0_u8);
@@ -434,8 +488,62 @@ mod tests {
                 zero_point,
                 v.as_slice().unwrap(),
                 quantized.as_slice_mut().unwrap(),
-            );
+            )
+            .unwrap();
             assert_eq!(quantized.as_slice().unwrap(), *quantized_ok);
+        }
+    }
+
+    /// The lane fold against the scalar fold it replaced, across lengths that leave every
+    /// remainder size, with NaN, signed zeros and infinities mixed in.
+    #[test]
+    fn min_max_with_zero_matches_scalar_fold() {
+        fn scalar(xs: &[f32]) -> (f32, f32) {
+            xs.iter().fold((0., 0.), |(a_min, a_max), &v| {
+                if v < a_min {
+                    (v, a_max)
+                } else if v > a_max {
+                    (a_min, v)
+                } else {
+                    (a_min, a_max)
+                }
+            })
+        }
+        let specials = [f32::NAN, -0.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, -1e-30, 1e30];
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for len in 0..80 {
+            for _ in 0..50 {
+                let xs: Vec<f32> = (0..len)
+                    .map(|_| {
+                        let r = next();
+                        if r % 7 == 0 {
+                            specials[(r >> 8) as usize % specials.len()]
+                        } else {
+                            (r as i32 as f32) / 1e7
+                        }
+                    })
+                    .collect();
+                let (a, b) = (min_max_with_zero(&xs), scalar(&xs));
+                assert_eq!(
+                    (a.0.to_bits(), a.1.to_bits()),
+                    (b.0.to_bits(), b.1.to_bits()),
+                    "{xs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn min_max_does_not_depend_on_pieces() {
+        for len in [0, 1, 16383, 16384, 16385, 200_003] {
+            let xs: Vec<f32> = (0..len).map(|i| (i as f32 * 0.37).sin() * i as f32).collect();
+            assert_eq!(par_min_max_with_zero(&xs).unwrap(), min_max_with_zero(&xs), "{len}");
         }
     }
 
@@ -448,7 +556,7 @@ mod tests {
         // The value on a tie. scale is exactly 1, so 0.5 survives the division as a tie.
         // round_ties_even(0.5) = 0, so y = 0 + 127; rounding away from zero would give 128.
         let v = arr1(&[-127f32, 128., 0.5]).into_dyn();
-        let (scale, zero_point) = scale_and_zero_point(v.as_slice().unwrap());
+        let (scale, zero_point) = scale_and_zero_point(min_max_with_zero(v.as_slice().unwrap()));
         assert_eq!(scale, 1.0);
         assert_eq!(zero_point, 127);
         let mut quantized = v.mapv(|_| 0_u8);
@@ -457,14 +565,15 @@ mod tests {
             zero_point,
             v.as_slice().unwrap(),
             quantized.as_slice_mut().unwrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(quantized.as_slice().unwrap(), &[0, 255, 127]);
 
         // The zero point on a tie: -min/scale is exactly 126.5, whose integer part is even.
         // round_ties_even gives 126; rounding away from zero would give 127 and shift every
         // output by one.
         let v = arr1(&[-253f32, 257.]).into_dyn();
-        let (scale, zero_point) = scale_and_zero_point(v.as_slice().unwrap());
+        let (scale, zero_point) = scale_and_zero_point(min_max_with_zero(v.as_slice().unwrap()));
         assert_eq!(scale, 2.0);
         assert_eq!(zero_point, 126);
         let mut quantized = v.mapv(|_| 0_u8);
@@ -473,7 +582,8 @@ mod tests {
             zero_point,
             v.as_slice().unwrap(),
             quantized.as_slice_mut().unwrap(),
-        );
+        )
+        .unwrap();
         assert_eq!(quantized.as_slice().unwrap(), &[0, 254]);
     }
 }
