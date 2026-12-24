@@ -77,8 +77,6 @@ thread_local! {
 ///
 /// Read at kernel-pick time, which is before the rayon install at dispatch, so
 /// the Apple matrix policy can score a kernel by the pool that will run it.
-/// The policy is macOS-only; other targets compile this and do not call it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn current_executor_threads() -> usize {
     match current_tract_executor() {
         Executor::SingleThread => 1,
@@ -184,37 +182,31 @@ pub fn set_threading_element_threshold(elements: usize) {
     THREADING_ELEMENT_THRESHOLD.store(elements, Ordering::Relaxed);
 }
 
-/// Split `0..n` into at most `groups` contiguous ranges of near-equal length and
-/// run `f` on each, across the executor installed by [`multithread_tract_scope`].
-/// Runs `f(0..n)` inline when the executor is single-threaded, or when there would
-/// be fewer than two ranges. Ranges are disjoint and cover `0..n`; their order of
-/// execution is unspecified. The first error returned is the one reported.
-pub fn par_ranges(
-    n: usize,
-    groups: usize,
-    f: impl Fn(std::ops::Range<usize>) -> TractResult<()> + Sync + Send,
-) -> TractResult<()> {
+/// Whether `count` jobs of equal size are better run side by side, one thread each, than one
+/// after the other with every thread in each: when they fill the threads evenly enough.
+pub fn jobs_fill_executor(count: usize) -> bool {
+    let threads = current_executor_threads();
+    threads > 1 && (count.is_multiple_of(threads) || count >= 4 * threads)
+}
+
+/// Run `f(0)` to `f(count - 1)` side by side on the current executor, each of them
+/// single-threaded. One after the other, in order, when the executor has a single thread.
+pub fn par_jobs(count: usize, f: impl Fn(usize) -> TractResult<()> + Sync) -> TractResult<()> {
     #[cfg(feature = "multithread-mm")]
     {
         use rayon::prelude::*;
-        let groups = groups.min(n);
-        if groups >= 2 {
-            let len = n.div_ceil(groups);
-            let groups = n.div_ceil(len);
-            let run =
-                || (0..groups).into_par_iter().try_for_each(|g| f(g * len..((g + 1) * len).min(n)));
-            match current_tract_executor() {
-                Executor::MultiThread(pool) if pool.current_num_threads() > 1 => {
-                    return pool.install(run);
-                }
-                Executor::RayonGlobal => return run(),
-                _ => (),
-            }
+        let run = || {
+            (0..count)
+                .into_par_iter()
+                .try_for_each(|job| multithread_tract_scope(Executor::SingleThread, || f(job)))
+        };
+        match current_tract_executor() {
+            Executor::SingleThread => (),
+            Executor::MultiThread(pool) => return pool.install(run),
+            Executor::RayonGlobal => return run(),
         }
     }
-    #[cfg(not(feature = "multithread-mm"))]
-    let _ = groups;
-    f(0..n)
+    (0..count).try_for_each(f)
 }
 
 /// Process `out` in parallel over its outer (row) axis, dispatching across the
