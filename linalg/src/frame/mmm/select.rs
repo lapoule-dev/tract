@@ -268,6 +268,14 @@ impl MmmDispatch {
             DatumType::I32 if self.isa.has(Isa::X86_64AmxInt8) => {
                 Some(StorePreference { axis: StoreAxis::N, max_k: 512 })
             }
+            // Not measured against the depth yet: swapped whatever it is.
+            DatumType::F32 if self.isa.has(Isa::Aarch64Sme) => None,
+            DatumType::F32 if self.isa.has(Isa::Aarch64AppleAmx) => {
+                Some(StorePreference { axis: StoreAxis::N, max_k: usize::MAX })
+            }
+            DatumType::F32 if self.isa.has(Isa::Aarch64) => {
+                Some(StorePreference { axis: StoreAxis::M, max_k: usize::MAX })
+            }
             _ => None,
         }
     }
