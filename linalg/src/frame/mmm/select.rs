@@ -257,19 +257,10 @@ impl MmmDispatch {
             .collect()
     }
 
-    /// The layout of C the matrix kernels for this accumulator store whole vectors to, where they
-    /// store one item at a time to any other. `None` where there is no such difference.
-    pub fn store_preference(&self, accumulator: DatumType) -> Option<StorePreference> {
-        use crate::isa::Isa;
-        match accumulator {
-            DatumType::F32 if self.isa.has(Isa::X86_64Fma) => {
-                Some(StorePreference { axis: StoreAxis::M, max_k: 256 })
-            }
-            DatumType::I32 if self.isa.has(Isa::X86_64AmxInt8) => {
-                Some(StorePreference { axis: StoreAxis::N, max_k: 512 })
-            }
-            _ => None,
-        }
+    /// Whether the matrix kernels for this accumulator write vectors only to a C contiguous
+    /// along `m`, and one item at a time otherwise.
+    pub fn prefers_m_contiguous_store(&self, accumulator: DatumType) -> bool {
+        accumulator == DatumType::F32 && self.isa.has(crate::isa::Isa::X86_64Fma)
     }
 
     /// This platform’s tiers, highest precedence first: the ladder [`Self::preferred`] walks.
