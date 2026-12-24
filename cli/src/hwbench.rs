@@ -434,8 +434,8 @@ fn bench_shape(
     let a = Tensor::zero_dt(dt, &[m, k])?;
     let b = Tensor::zero_dt(dt, &[k, n])?;
     // C is laid out as the einsum lowering would have it.
-    let store = tract_linalg::MmmDispatch::native().store_preference(dt);
-    let m_contiguous = n > 1 && store.is_some_and(|s| s.axis == tract_linalg::mmm::StoreAxis::M);
+    let store_axis = tract_linalg::MmmDispatch::native().vector_store_axis(dt);
+    let m_contiguous = n > 1 && store_axis == Some(tract_linalg::mmm::StoreAxis::M);
     let (m_axis, n_axis) = if m_contiguous { (1, 0) } else { (0, 1) };
     let mut c = Tensor::zero_dt(dt, &if m_contiguous { [n, m] } else { [m, n] })?;
     let pick = planned_pick(dt, m, k, n)?;
