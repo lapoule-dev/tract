@@ -1682,6 +1682,148 @@ pub(crate) fn one_input_is_uniform(
     Ok(None)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The scores of an attention over a sequence of any length: scaled, biased by query, summed.
+    #[test]
+    fn symbolic_sizes_run_on_the_linalg_kernels() -> TractResult<()> {
+        use crate::ops::math::{add, mul};
+        let mut model = TypedModel::default();
+        let s = model.symbols.sym("S");
+        let scores = model.add_source("scores", f32::fact(dims!(3, s, s)))?;
+        let scale = model.add_source("scale", f32::fact(dims!(1, 1, 1)))?;
+        let bias = model.add_source("bias", f32::fact(dims!(3, s, 1)))?;
+        let others = model.add_source("others", f32::fact(dims!(3, s, s)))?;
+        let scaled = model.wire_node("scaled", mul(), &[scores, scale])?[0];
+        let biased = model.wire_node("biased", add(), &[scores, bias])?[0];
+        let sum = model.wire_node("sum", add(), &[scores, others])?[0];
+        model.select_output_outlets(&[scaled, biased, sum])?;
+        let optimized = model.clone().into_optimized()?;
+        assert!(optimized.nodes.iter().all(|n| !n.op_is::<TypedBinOp>()), "{optimized}");
+        let (model, optimized) = (model.into_runnable()?, optimized.into_runnable()?);
+        for s in [0, 1, 2, 17, 40] {
+            let tensor = |shape: &[usize], step: f32| -> TractResult<TValue> {
+                let len = shape.iter().product::<usize>();
+                let items: Vec<f32> = (0..len).map(|i| i as f32 * step - 1.).collect();
+                Ok(Tensor::from_shape(shape, &items)?.into_tvalue())
+            };
+            let inputs = tvec!(
+                tensor(&[3, s, s], 0.25)?,
+                tensor(&[1, 1, 1], 1.)?,
+                tensor(&[3, s, 1], 0.5)?,
+                tensor(&[3, s, s], 0.75)?,
+            );
+            let expected = model.run(inputs.clone())?;
+            let found = optimized.run(inputs)?;
+            for (expected, found) in expected.iter().zip(found.iter()) {
+                expected.close_enough(found, Approximation::Exact)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reproducer for the OptBinUnicast panic seen on Nemotron decoder CI
+    /// (cuda-lovelace + Darwin): a tensor of shape `[1, 1, 640]` with strides
+    /// `[1, 1, 1]` instead of the natural `[640, 640, 1]`. TensorView::at_prefix then
+    /// returns a view whose `len()` reads `strides[1] = 1`, so the unicast
+    /// kernel sees `a.len = 1, b.len = 640` and OOBs into the tile buffer.
+    ///
+    /// Pre-fix this test panics inside `linalg/src/frame/unicast.rs` with
+    /// "range end index 640 out of range for slice of length …". With the
+    /// natural-strides guard in `OptBinUnicast::eval`, the call falls back to
+    /// `BinMiniOp::eval` and produces correct output.
+    #[test]
+    fn opt_bin_unicast_falls_back_on_non_natural_strides() {
+        let a_data: Vec<f32> = (0..640).map(|i| i as f32).collect();
+        let mut a = tensor1(&a_data);
+        unsafe { a.set_geometry_unchecked(&[1, 1, 640], &[1, 1, 1]) };
+        assert_ne!(a.strides(), &*Tensor::natural_strides(a.shape()));
+
+        // `b` is a normal contiguous tensor of the same declared shape.
+        let b_data: Vec<f32> = vec![1.0; 640];
+        let b = tensor1(&b_data).into_shape(&[1, 1, 640]).unwrap();
+
+        let linalg_fn = Func::BinUnicast(BinOp::Add)
+            .bin(f32::datum_type())
+            .expect("f32 unicast Add kernel available");
+        let op = OptBinUnicast { binop: Box::new(Add), eval_fn: Arc::from(linalg_fn) };
+
+        let out =
+            op.eval(&EvalContext::out_of_plan(), tvec!(a.into_tvalue(), b.into_tvalue())).unwrap();
+        let out = &out[0];
+        assert_eq!(out.shape(), &[1, 1, 640]);
+        let plain = out.try_as_plain_ram().unwrap();
+        let out_slice = plain.as_slice::<f32>().unwrap();
+        for (i, v) in out_slice.iter().enumerate() {
+            assert_eq!(*v, i as f32 + 1.0, "mismatch at {i}");
+        }
+    }
+
+    /// A zero-sized outer dim (a symbolic batch or sequence resolving to 0) has
+    /// no elements to write, so both fast paths must no-op. The kernels cannot
+    /// be handed the empty tensor: `as_slice_mut` builds a slice from the null
+    /// data pointer, and the by-scalar kernel reads `b[0]` off a zero-length
+    /// slice.
+    #[test]
+    fn zero_sized_outer_dim_is_a_noop() {
+        let a = Tensor::zero::<f32>(&[0, 4, 8]).unwrap();
+        let b = Tensor::zero::<f32>(&[0, 4, 1]).unwrap();
+        let linalg_fn = Func::BinByScalar(BinOp::Add)
+            .bin(f32::datum_type())
+            .expect("f32 by_scalar Add kernel available");
+        let op = OptBinByScalar {
+            binop: Box::new(Add),
+            eval_fn: Arc::from(linalg_fn),
+            linalg_op: BinOp::Add,
+        };
+        let out =
+            op.eval(&EvalContext::out_of_plan(), tvec!(a.into_tvalue(), b.into_tvalue())).unwrap();
+        assert_eq!(out[0].shape(), &[0, 4, 8]);
+
+        let a = Tensor::zero::<f32>(&[0, 4, 16]).unwrap();
+        let b = Tensor::zero::<f32>(&[1, 4, 16]).unwrap();
+        let linalg_fn = Func::BinUnicast(BinOp::Add)
+            .bin(f32::datum_type())
+            .expect("f32 unicast Add kernel available");
+        let op = OptBinUnicast { binop: Box::new(Add), eval_fn: Arc::from(linalg_fn) };
+        let out =
+            op.eval(&EvalContext::out_of_plan(), tvec!(a.into_tvalue(), b.into_tvalue())).unwrap();
+        assert_eq!(out[0].shape(), &[0, 4, 16]);
+    }
+
+    /// A quantized uniform input that dequantizes to 0 is neutral for Add on
+    /// either side, but the node still re-encodes its variable input into the
+    /// output quantization parameters. `declutter_neutral` must therefore cast
+    /// the variable input, which is inlet 1 here, not inlet 0.
+    #[test]
+    fn q_neutral_add_requantizes_the_variable_input() -> TractResult<()> {
+        let x_dt = DatumType::QU8(QParams::ZpScale { zero_point: 10, scale: 0.02 });
+        let zero_dt = DatumType::QU8(QParams::ZpScale { zero_point: 61, scale: 1. });
+        let out_dt = DatumType::QU8(QParams::ZpScale { zero_point: 0, scale: 0.5 });
+
+        let mut model = TypedModel::default();
+        let x = model.add_source("x", x_dt.fact([4]))?;
+        // A quantized zero tensor is filled with its zero point, so this
+        // constant dequantizes to 0.0 everywhere.
+        let zero = model.add_const("zero", Tensor::zero_dt(zero_dt, &[4])?)?;
+        let add = model.wire_node("add", TypedBinOp(Box::new(Add), Some(out_dt)), &[zero, x])?[0];
+        model.select_output_outlets(&[add])?;
+
+        let mut input = Tensor::zero_dt(x_dt, &[4])?;
+        input.try_as_plain_ram_mut()?.as_slice_mut::<u8>()?.copy_from_slice(&[10, 35, 60, 200]);
+        let input = tvec!(input.into_tvalue());
+
+        let before = model.clone().into_runnable()?.run(input.clone())?;
+        let decluttered = model.into_decluttered()?;
+        assert!(decluttered.nodes().iter().all(|n| n.op_as::<TypedBinOp>().is_none()));
+        let after = decluttered.into_runnable()?.run(input)?;
+        assert_eq!(&*before[0], &*after[0]);
+        Ok(())
+    }
+}
+
 /// Compare an integer wire with a constant in the wire's own type rather than
 /// through a cast to TDim.
 ///
