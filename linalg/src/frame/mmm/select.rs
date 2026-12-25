@@ -266,7 +266,7 @@ impl MmmDispatch {
             DatumType::F32 if self.isa.has(Isa::X86_64Fma) => {
                 Some(StorePreference { axis: StoreAxis::M, max_k: 256 })
             }
-            DatumType::I32 if self.isa.has(Isa::X86_64AmxInt8) => {
+            DatumType::I32 if self.isa.has(Isa::X86_64Avx512Vnni) => {
                 Some(StorePreference { axis: StoreAxis::N, max_k: 512 })
             }
             _ => None,
