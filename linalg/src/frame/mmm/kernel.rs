@@ -45,6 +45,11 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
     fn packings(&self) -> &[(Box<dyn MMMInputFormat>, Box<dyn MMMInputFormat>)];
     fn stores(&self) -> Cow<'_, [DatumType]>;
 
+    /// See [`MatMatMul::selectable`].
+    fn selectable(&self, _packing: usize) -> bool {
+        true
+    }
+
     #[allow(unused_variables)]
     fn can_fuse(&self, spec: &FusedSpec) -> bool {
         true
@@ -103,6 +108,8 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub boost: fn() -> isize,
     pub can_fuse: fn(&FusedSpec) -> bool,
     pub row_major_store: bool,
+    /// See [`MatMatMul::selectable`].
+    pub selectable: fn(usize) -> bool,
 }
 
 impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
@@ -124,6 +131,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             boost: || 0,
             can_fuse: |_| true,
             row_major_store: false,
+            selectable: |_| true,
         };
         kernel.with_packing(packing_a, packing_b)
     }
@@ -213,6 +221,10 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
 
     fn can_fuse(&self, spec: &FusedSpec) -> bool {
         (self.can_fuse)(spec)
+    }
+
+    fn selectable(&self, packing: usize) -> bool {
+        (self.selectable)(packing)
     }
 
     unsafe fn kernel(&self, op: &[FusedKerSpec<Self::Acc>]) -> isize {
