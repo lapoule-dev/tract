@@ -6,7 +6,8 @@ use std::sync::Arc;
 use tract_data::internal::*;
 
 use crate::mmm::{
-    EagerPackedInput, MMMInputFormat, MMMInputValue, PackedExoticFact, PackedMatrixStorage,
+    EagerPackedInput, FromPlain, MMMInputFormat, MMMInputValue, PackedExoticFact,
+    PackedMatrixStorage,
 };
 
 use crate::WeightType;
@@ -1384,6 +1385,24 @@ impl std::fmt::Display for PackedI8K4 {
         if self.k_alignment != 4 { write!(f, "/K{}", self.k_alignment) } else { Ok(()) }
     }
 }
+/// Four rows of `R` items, as `R` groups of four.
+unsafe fn interleave_rows<const R: usize>(from: *const u8, to: *mut u8) {
+    unsafe {
+        let from = &*(from as *const [[u8; R]; 4]);
+        let to = &mut *(to as *mut [[u8; 4]; R]);
+        for (ix, to) in to.iter_mut().enumerate() {
+            *to = [from[0][ix], from[1][ix], from[2][ix], from[3][ix]];
+        }
+    }
+}
+
+/// `BLOCKS` times four rows of `R` items, each four as `R` groups of four.
+unsafe fn interleave_plain<const R: usize, const BLOCKS: usize>(from: *const u8, to: *mut u8) {
+    for block in 0..BLOCKS {
+        unsafe { interleave_rows::<R>(from.add(4 * R * block), to.add(4 * R * block)) }
+    }
+}
+
 impl MMMInputFormat for PackedI8K4 {
     fn prepare_tensor(&self, t: &Tensor, k_axis: usize, mn_axis: usize) -> TractResult<Tensor> {
         Ok(PackedMatrixStorage::new(self.prepare_one(t, k_axis, mn_axis)?)
@@ -1416,6 +1435,20 @@ impl MMMInputFormat for PackedI8K4 {
     }
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
         mn.divceil(self.r) * self.panel(k.to_usize().unwrap_or(0))
+    }
+    fn k_stride_bytes(&self) -> Option<usize> {
+        Some(self.k_alignment * self.r)
+    }
+    fn plain_source(&self) -> Option<FromPlain> {
+        let convert = match (self.r, self.k_alignment) {
+            (8, 4) => interleave_plain::<8, 1>,
+            (16, 4) => interleave_plain::<16, 1>,
+            (32, 4) => interleave_plain::<32, 1>,
+            (8, 64) => interleave_plain::<8, 16>,
+            (16, 64) => interleave_plain::<16, 16>,
+            _ => return None,
+        };
+        Some(FromPlain { plain: PackedFormat::new(i8::datum_type(), self.r, self.align), convert })
     }
     fn extract_at_mn_f16(&self, _: &EagerPackedInput, _: usize, _: &mut [f16]) -> TractResult<()> {
         bail!("no f16 extract")
@@ -1753,6 +1786,23 @@ mod test {
         for (tight, padded) in tight.chunks(8 * r).zip(padded.chunks(64 * r)) {
             assert_eq!(padded[..8 * r], *tight);
             assert!(padded[8 * r..].iter().all(|byte| *byte == 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn i8k4_from_plain_is_the_packed_panel() -> TractResult<()> {
+        use crate::frame::mmm::{EagerPackedInput, MMMInputFormat};
+        for (r, k_alignment) in [(8, 4), (16, 4), (32, 4), (8, 64), (16, 64)] {
+            let format = super::PackedI8K4::new(r).with_k_alignment(k_alignment);
+            let values = (0..k_alignment * r).map(|i| (i % 251) as u8 as i8).collect::<Vec<_>>();
+            let values = Tensor::from_shape(&[k_alignment, r], &values)?;
+            let expected = format.prepare_one(&values, 0, 1)?;
+            let expected = expected.downcast_ref::<EagerPackedInput>().unwrap().packed.as_bytes();
+            let mut found = vec![0u8; format.k_stride_bytes().unwrap()];
+            let from = format.plain_source().unwrap();
+            unsafe { (from.convert)(values.as_bytes().as_ptr(), found.as_mut_ptr()) };
+            assert_eq!(found, expected, "{r} {k_alignment}");
         }
         Ok(())
     }
@@ -2219,6 +2269,24 @@ mod test {
             buf
         }
 
+        // Plain panels, converted four values of k at a time.
+        fn converted_bytes(&self) -> Option<Vec<i8>> {
+            let format = super::PackedI8K4::new(self.r);
+            let convert = super::MMMInputFormat::plain_source(&format)?.convert;
+            let logical = self.logical();
+            let mut bytes = vec![0i8; format.len(self.k, self.mn)];
+            for (block, to) in bytes.chunks_exact_mut(4 * self.r).enumerate() {
+                let blocks = self.k.div_ceil(4);
+                let (panel, block) = (block / blocks, block % blocks);
+                let plain: Vec<i8> = (0..4 * self.r)
+                    .map(|i| [block * 4 + i / self.r, panel * self.r + i % self.r])
+                    .map(|at| logical.get(at).copied().unwrap_or(0))
+                    .collect();
+                unsafe { convert(plain.as_ptr() as *const u8, to.as_mut_ptr() as *mut u8) };
+            }
+            Some(bytes)
+        }
+
         fn check(&self) {
             let reference = self.reference();
             assert_eq!(
@@ -2231,6 +2299,9 @@ mod test {
                 reference,
                 "write_with_k_outer disagrees with reference for {self:?}"
             );
+            if let Some(converted) = self.converted_bytes() {
+                assert_eq!(converted, reference, "plain_source disagrees for {self:?}");
+            }
         }
     }
 
