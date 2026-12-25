@@ -4,7 +4,7 @@ use ndarray::Dimension;
 use num_integer::Integer;
 use num_traits::One;
 use tract_linalg::mmm::{AsInputValue, FusedSpec, MMMInputValue, MatMatMul, Query};
-use tract_linalg::multithread::par_jobs;
+use tract_linalg::multithread::{current_executor_threads, par_jobs};
 
 use crate::internal::*;
 use crate::model::Rewriter;
@@ -91,16 +91,34 @@ fn block_bytes() -> usize {
     (info.l2 / info.l2_sharers.max(1) / 8).clamp(64 << 10, 512 << 10)
 }
 
-fn pick(m: usize, k: usize, n: usize) -> TractResult<(Box<dyn MatMatMul>, usize)> {
-    let query =
-        Query { allow_extractor: false, ..Query::plain(DatumType::F32, Some(m), Some(k), Some(n)) };
-    let (mmm, packing, _) =
-        tract_linalg::MmmDispatch::native().pick(&query).context("No matmul found")?;
-    Ok((mmm, packing))
+type Picked = (Box<dyn MatMatMul>, usize);
+
+/// The kernel for a product and its packing. Weighing them all takes longer than a small product,
+/// so the last picks are kept.
+fn pick(m: usize, k: usize, n: usize) -> TractResult<Picked> {
+    const KEPT: usize = 16;
+    let shape = [m, k, n, current_executor_threads()];
+    PICKED.with_borrow_mut(|kept| {
+        if let Some((_, picked)) = kept.iter().find(|(of, _)| *of == shape) {
+            return Ok(picked.clone());
+        }
+        let query = Query {
+            allow_extractor: false,
+            ..Query::plain(DatumType::F32, Some(m), Some(k), Some(n))
+        };
+        let (mmm, packing, _) =
+            tract_linalg::MmmDispatch::native().pick(&query).context("No matmul found")?;
+        if kept.len() == KEPT {
+            kept.remove(0);
+        }
+        kept.push((shape, (mmm.clone(), packing)));
+        Ok((mmm, packing))
+    })
 }
 
 thread_local! {
     static SCORES: RefCell<Option<Tensor>> = const { RefCell::new(None) };
+    static PICKED: RefCell<Vec<([usize; 4], Picked)>> = const { RefCell::new(vec![]) };
 }
 
 /// Runs `f` on a buffer of at least `len` items, kept by the thread for the next call.
@@ -216,12 +234,14 @@ impl EvalOp for OptAttention {
             Ok(())
         })?;
 
+        // SAFETY: the blocks of rows cover the output, and each job writes one of them whole.
         let mut output = unsafe { Tensor::uninitialized::<f32>(&shape)? };
         let [along_rows, along_features] = self.output.matrix_strides(&output);
         let mut stores = Vec::with_capacity(batch.len() * blocks);
         for coords in &batch {
             let offset = self.output.offset(&output, coords);
             for ix in 0..blocks {
+                // SAFETY: the block starts inside the output, and no other store has its rows.
                 unsafe {
                     let spec = gather.c_from_data_and_strides(
                         size_of::<f32>(),
@@ -247,6 +267,8 @@ impl EvalOp for OptAttention {
                 + first * self.query.stride(query, self.query.matrix[0]) as usize;
             let packed = pack(&self.query, query, &**query_packer, offset, [rows, depth])?;
             with_scores(block * keys, |scores| {
+                // SAFETY: `scores` holds `block` rows of `keys` items, and `rows` is at most
+                // `block`.
                 unsafe {
                     let spec = score.c_from_data_and_strides(size_of::<f32>(), 1, keys as isize);
                     let store = spec.wrap(&mut scores.view_mut());
@@ -280,12 +302,14 @@ impl EvalOp for OptAttention {
                             }
                         }
                     }
-                    softmax.run(data, keys)?;
+                    softmax.run(data, keys);
                 }
                 let shape = [rows, keys];
                 let strides = [keys as isize, 1];
                 let view = TensorView::from_bytes(scores, 0, &shape, &strides)?;
                 let packed = score_packer.prepare_one_view(&view, 1, 0)?;
+                // SAFETY: the operands are packed for this kernel, and the store is the one of this
+                // job.
                 unsafe {
                     gather.run(
                         features,
@@ -550,6 +574,22 @@ mod tests {
         let threaded =
             tract_linalg::multithread::multithread_tract_scope(executor, || runnable.run(inputs))?;
         threaded[0].close_enough(&reference[0], Approximation::Approximate)
+    }
+
+    #[test]
+    fn kept_picks_are_those_of_their_shape() -> TractResult<()> {
+        let shapes = || (1..=20).map(|i| (32 * i, 16 * i, 7 * i));
+        let names = |forget: bool| -> TractResult<Vec<(String, usize)>> {
+            let name = |(m, k, n)| {
+                if forget {
+                    PICKED.take();
+                }
+                pick(m, k, n).map(|(mmm, packing)| (mmm.name().to_string(), packing))
+            };
+            shapes().chain(shapes().rev()).map(name).collect()
+        };
+        ensure!(names(false)? == names(true)?);
+        Ok(())
     }
 
     #[test]
