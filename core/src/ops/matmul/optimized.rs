@@ -196,6 +196,8 @@ impl ProtoFusedSpec {
             ProtoFusedSpec::Dequantize { scale, offset, floor } => {
                 let offset = offset.as_ref().map(|(v, map)| {
                     let mut v = inputs[*v].view();
+                    // SAFETY: `output_coords` is in the output, whose axes `map` sends to those of
+                    // the input.
                     unsafe { map.translate_view(output_coords, &mut v) };
                     v
                 });
@@ -393,6 +395,7 @@ fn dequantize_spec<'t>(
     offset: Option<TensorView<'t>>,
     floor: Option<usize>,
 ) -> FusedSpec<'t> {
+    // SAFETY: the scale and the floor were checked to be f32 scalars when they were fused.
     let scalar = |ix: usize| unsafe { inputs[ix].as_slice_unchecked::<f32>()[0] };
     FusedSpec::Dequantize { scale: scale.map_or(1., scalar), offset, floor: floor.map(scalar) }
 }
