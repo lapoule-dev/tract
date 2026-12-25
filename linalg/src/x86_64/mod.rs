@@ -133,8 +133,6 @@ pub mod quantize;
 pub mod rms_norm;
 pub mod softmax;
 mod softmax_rows;
-pub mod state_space;
-pub mod unicast;
 
 /// A CPUID feature probe, answering false in a build that does not target x86_64: the
 /// kernels it gates are bail stubs there, so nothing may select them.
