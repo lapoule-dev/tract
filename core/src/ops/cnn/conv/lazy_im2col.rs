@@ -338,6 +338,7 @@ impl LazyIm2colInput {
             .chunk_by(|a, b| b - a == size_of::<T>() as isize)
             .map(|run| (run[0], run.len()))
             .collect();
+        // SAFETY: the caller knows these points and taps to be inside the input.
         unsafe {
             let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
             let k_range = k_range.start as usize..k_range.end as usize;
@@ -346,6 +347,53 @@ impl LazyIm2colInput {
                     let run = ptr.wrapping_offset(k_offset + n_offset) as *const T;
                     writer.write_slice(std::slice::from_raw_parts(run, *len));
                 }
+            }
+        }
+    }
+
+    /// Whether a wide panel is better gathered by [`Self::input_points`] than run by run: its
+    /// points, strided, are not consecutive elements.
+    fn strided<T>(&self, n_range: &Range<isize>) -> bool {
+        let n = n_range.start as usize;
+        let offsets = &self.im2col.n_byte_offsets;
+        n_range.len() >= 2 && offsets[n + 1] - offsets[n] != size_of::<T>() as isize
+    }
+
+    /// The gather of a wide panel point by point. `masks` holds the taps inside the input for
+    /// each point, if some are not: these read as zero.
+    fn input_points<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n_range: Range<isize>,
+        masks: Option<&[u64]>,
+    ) {
+        let taps = self.im2col.taps;
+        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let all = masks.map_or(u64::MAX, |masks| masks.iter().fold(u64::MAX, |a, b| a & b));
+        let mut row = [T::default(); 64];
+        let row = &mut row[..offsets.len()];
+        // SAFETY: points and taps are inside the input, but for those that `masks` leaves out.
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            for k in k_range.start as usize..k_range.end as usize {
+                let ptr = ptr.wrapping_offset(self.im2col.k_byte_offsets[k]);
+                // Masks are for 64 taps at most.
+                let tap = if masks.is_some() { 1 << (k % taps) } else { 1u64 };
+                if let Some(masks) = masks.filter(|_| all & tap == 0) {
+                    for ((item, offset), mask) in row.iter_mut().zip(offsets).zip(masks) {
+                        *item = if mask & tap != 0 {
+                            *(ptr.wrapping_offset(*offset) as *const T)
+                        } else {
+                            T::default()
+                        };
+                    }
+                } else {
+                    for (item, offset) in row.iter_mut().zip(offsets) {
+                        *item = *(ptr.wrapping_offset(*offset) as *const T);
+                    }
+                }
+                writer.write_slice(row);
             }
         }
     }
@@ -556,6 +604,9 @@ impl LazyIm2colInput {
             let points = n_range.start as usize..n_range.end as usize;
             if point_tap_masks(&self.im2col.axis_tap_masks, self.im2col.taps, points, masks) {
                 if n_range.len() >= MIN_POINTS_BY_RUNS {
+                    if self.strided::<T>(&n_range) {
+                        return self.input_points(writer, k_range, n_range, Some(masks));
+                    }
                     return self.input_checked_runs(writer, k_range, n_range, masks);
                 }
                 return self.input_checked(writer, k_range, n_range, masks);
@@ -581,6 +632,9 @@ impl LazyIm2colInput {
             }
         }
         if n_range.len() >= MIN_POINTS_BY_RUNS {
+            if self.strided::<T>(&n_range) && n_range.len() <= 64 {
+                return self.input_points(writer, k_range, n_range, None);
+            }
             return self.input_runs(writer, k_range, n_range);
         }
         match n_range.len() {
@@ -702,6 +756,7 @@ impl LazyIm2colInput {
             })
             .collect();
         let zeros = [T::default(); 64];
+        // SAFETY: a run has a start only where `masks` says that its points are inside the input.
         unsafe {
             let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
             for k in k_range.start as usize..k_range.end as usize {
