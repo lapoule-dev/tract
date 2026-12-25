@@ -157,6 +157,7 @@ fn i32_to_f32_in_place(mut tensor: Tensor) -> TractResult<Tensor> {
         vectorized(|| chunk.iter_mut().for_each(|x| *x = (*x as f32).to_bits() as i32));
         Ok(())
     })?;
+    // SAFETY: each i32 was replaced above by the bits of an f32, of the same size.
     unsafe { tensor.set_datum_type(DatumType::F32) };
     Ok(tensor)
 }
@@ -168,6 +169,7 @@ pub(crate) fn par_float_cast(input: &Tensor, to: DatumType) -> TractResult<Optio
     if (from, to) == (DatumType::I32, DatumType::F32) {
         let Ok(src) = input.try_as_plain_ram() else { return Ok(None) };
         let src = src.as_slice::<i32>()?;
+        // SAFETY: every item is written below, before any is read.
         let mut output = unsafe { Tensor::uninitialized::<f32>(input.shape())? };
         let mut dst = output.try_as_plain_ram_mut()?;
         par_chunks_mut(dst.as_slice_mut::<f32>()?, 1, src.len(), |first, chunk| {
