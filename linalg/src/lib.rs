@@ -59,6 +59,7 @@ pub mod cache;
 pub mod generic;
 pub mod knobs;
 pub mod multithread;
+pub mod quantize;
 pub mod topology;
 mod vectorized;
 pub mod winograd_f16;
