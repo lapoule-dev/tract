@@ -483,6 +483,7 @@ MMMRustKernel! { x86_64; kernel => avx512amx_mmm_f32_32x32<f32>(32, 32)@(64, 64)
         k
     };
     boost(|| crate::isa::NEVER_PREFERRED)
+    live_cols(true)
 }
 
 #[cfg(test)]
