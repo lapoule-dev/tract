@@ -279,19 +279,18 @@ impl PackedBlockQuantFormat {
         }
     }
 
-    /// The layout of [`q4_0_dot`], for Q4_0 only.
-    pub fn by_groups(bq: &q4_0::BaseQ4_0, r: usize) -> Self {
+    /// The layout of [`q4_0_dot`], or that of [`ggml_dot`] for the other formats of ggml.
+    pub fn by_groups(bq: &dyn BlockQuant, r: usize) -> Self {
         PackedBlockQuantFormat { by_groups: true, ..Self::new(bq, r, 0, false) }
     }
 
-    /// The same, for kernels that put the codes of a chunk on one scale as they read them. Other
-    /// formats of ggml than Q4_0 are laid out by [`ggml_dot`].
+    /// The same, for kernels that put the codes of a chunk on one scale as they read them.
     pub fn by_chunks(bq: &dyn BlockQuant, r: usize) -> Self {
         PackedBlockQuantFormat { by_groups: true, one_scale: true, ..Self::new(bq, r, 0, false) }
     }
 
     fn by_ggml_dot(&self) -> bool {
-        self.one_scale && !(*self.bq).dyn_eq(&Q4_0)
+        self.by_groups && !(*self.bq).dyn_eq(&Q4_0)
     }
 
     pub fn simulate_precision_loss(
@@ -316,7 +315,7 @@ impl PackedBlockQuantFormat {
 impl MMMInputFormat for PackedBlockQuantFormat {
     fn simulate_precision_loss(&self, tensor: Tensor) -> TractResult<Tensor> {
         if self.by_ggml_dot() {
-            return ggml_dot::simulate_one_scale(self, tensor);
+            return ggml_dot::simulate(self, tensor);
         }
         if self.one_scale {
             return q4_0_dot::simulate_one_scale(tensor);

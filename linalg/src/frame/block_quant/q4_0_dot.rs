@@ -539,9 +539,10 @@ pub const F16: usize = 2;
 /// Declares them on a kernel that reads the weights as they are kept.
 pub fn with_packings<const MR: usize, const NR: usize>(
     k: crate::mmm::DynKernel<MR, NR, f32>,
+    bq: &dyn BlockQuant,
     dt: DatumType,
 ) -> crate::mmm::DynKernel<MR, NR, f32> {
-    let weights = PackedBlockQuantFormat::by_groups(&Q4_0, MR);
+    let weights = PackedBlockQuantFormat::by_groups(bq, MR);
     with_weights(k, weights, PackedQ8Activations::new(dt, NR, Layout::BlocksByGroups))
 }
 
