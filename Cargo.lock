@@ -6098,6 +6098,7 @@ dependencies = [
  "float-ord",
  "rayon",
  "tract-data",
+ "tract-linalg",
  "tract-nnef",
 ]
 

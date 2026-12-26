@@ -2,7 +2,7 @@ use super::activation::{activation_ops, wire_activation};
 use super::{ExpertLayout, GateMode, concat_block_quant_rows, scatter_add_weighted};
 use crate::ops::routed_matmul::f32_input;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tract_ndarray::{Array2, ArrayView2};
 use tract_nnef::internal::*;
@@ -12,6 +12,7 @@ use tract_nnef::tract_core::ops::einsum::EinSum;
 use tract_nnef::tract_core::ops::math::{add, mul};
 use tract_nnef::tract_core::ops::nn::ClampedSwiGlu;
 use tract_nnef::tract_core::tract_linalg::block_quant::BlockQuantStorage;
+use tract_nnef::tract_core::tract_linalg::multithread::par_jobs;
 
 pub(super) fn build_router_plan(
     wg: &Arc<Tensor>,
@@ -385,10 +386,7 @@ impl OpState for OptMoeFfnState {
         }
 
         let run_expert =
-            |plan: &Arc<TypedSimplePlan>, tokens: &[(usize, f32)]| -> TractResult<Option<Tensor>> {
-                if tokens.is_empty() {
-                    return Ok(None);
-                }
+            |plan: &Arc<TypedSimplePlan>, tokens: &[(usize, f32)]| -> TractResult<Tensor> {
                 let n = tokens.len();
                 let mut x_batch = Tensor::zero_dt(f32::datum_type(), &[n, d_model])?;
                 {
@@ -401,31 +399,31 @@ impl OpState for OptMoeFfnState {
                     }
                 }
                 let y_expert = plan.run(tvec![x_batch.into_tvalue()])?;
-                Ok(Some(y_expert[0].clone().into_tensor()))
+                Ok(y_expert[0].clone().into_tensor())
             };
 
-        #[cfg(not(target_family = "wasm"))]
-        let expert_outputs = {
-            use rayon::prelude::*;
-            expert_plans
-                .par_iter()
-                .zip(expert_tokens.par_iter())
-                .map(|(plan, tokens)| run_expert(plan, tokens))
-                .collect::<TractResult<Vec<_>>>()?
+        // Experts are small: each on one thread, those that have tokens side by side.
+        let busy: Vec<usize> =
+            (0..op.num_experts).filter(|expert| !expert_tokens[*expert].is_empty()).collect();
+        let outputs: Vec<OnceLock<Tensor>> = busy.iter().map(|_| OnceLock::new()).collect();
+        let run = |job: usize| -> TractResult<()> {
+            let expert = busy[job];
+            let output = run_expert(&expert_plans[expert], &expert_tokens[expert])?;
+            let _ = outputs[job].set(output);
+            Ok(())
         };
-        #[cfg(target_family = "wasm")]
-        let expert_outputs = expert_plans
-            .iter()
-            .zip(expert_tokens.iter())
-            .map(|(plan, tokens)| run_expert(plan, tokens))
-            .collect::<TractResult<Vec<_>>>()?;
+        if busy.len() > 1 {
+            par_jobs(busy.len(), run)?;
+        } else {
+            (0..busy.len()).try_for_each(run)?;
+        }
 
         // Scatter serially and in fixed expert order: a token routed to k
         // experts has k contributions landing on the same output row, so the
         // reduction order must stay deterministic.
         let mut output = Array2::<f32>::zeros((t_tokens, d_model));
-        for (y_expert, tokens) in expert_outputs.iter().zip(expert_tokens.iter()) {
-            let Some(y_expert) = y_expert else { continue };
+        for (y_expert, expert) in outputs.iter().zip(&busy) {
+            let (y_expert, tokens) = (y_expert.get().unwrap(), &expert_tokens[*expert]);
             let y_view: ArrayView2<f32> =
                 y_expert.to_plain_array_view::<f32>()?.into_dimensionality()?;
             scatter_add_weighted(&mut output, &y_view, tokens);
