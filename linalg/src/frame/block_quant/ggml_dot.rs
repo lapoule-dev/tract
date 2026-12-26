@@ -2,7 +2,8 @@
 //! multiply in integers: see [`super::q4_0_dot`].
 //!
 //! Q4_1 and Q4_K stay in 4 bits. Their blocks do not have their zero at code 8: what it is worth
-//! is kept besides the scale, and added to the codes as they are put on one scale.
+//! is kept besides the scale, and added to the codes as they are put on one scale, or to the sums
+//! of the block by kernels that take its own scale in.
 //!
 //! The others would take more memory than they save time, or the other way around, if they were
 //! widened as they are read: packing puts them in 8 bits, on one scale by chunk.
@@ -95,7 +96,7 @@ pub(super) fn pack_weights(
         let input = &input[row * row_bytes..][..row_bytes];
         let panel = &mut blob[row / r * panel_bytes..][..panel_bytes];
         if in_4_bits(bq) {
-            pack_row_in_4_bits(bq, input, panel, r, row % r);
+            pack_row_in_4_bits(format, input, panel, row % r);
         } else {
             pack_row_in_8_bits(bq, input, panel, r, row % r, k);
         }
@@ -109,19 +110,21 @@ pub(super) fn pack_weights(
 }
 
 /// Where the scales, the zeros and the codes of a block are in a panel of `blocks` of them.
-fn block_at(r: usize, blocks: usize, block: usize) -> [usize; 3] {
-    const TOGETHER: usize = CHUNK / BLOCK;
-    let (first, ix) = (block / TOGETHER * TOGETHER, block % TOGETHER);
+fn block_at(format: &PackedBlockQuantFormat, blocks: usize, block: usize) -> [usize; 3] {
+    let r = format.r;
+    let together = if format.one_scale { CHUNK / BLOCK } else { 1 };
+    let (first, ix) = (block / together * together, block % together);
     let at = first * zeros_block_bytes(r);
-    let together = TOGETHER.min(blocks - first);
+    let together = together.min(blocks - first);
     [at + ix * r * 2, at + (together + ix) * r * 2, at + together * r * 4 + ix * r * BLOCK / 2]
 }
 
-fn pack_row_in_4_bits(bq: &dyn BlockQuant, input: &[u8], panel: &mut [u8], r: usize, row: usize) {
+fn pack_row_in_4_bits(format: &PackedBlockQuantFormat, input: &[u8], panel: &mut [u8], row: usize) {
+    let (bq, r) = (&*format.bq, format.r);
     let blocks = panel.len() / zeros_block_bytes(r);
     let input = input.chunks_exact(bq.block_bytes()).flat_map(|quant| blocks_of(bq, quant));
     for (b, block) in input.enumerate() {
-        let [scales, zeros, codes] = block_at(r, blocks, b);
+        let [scales, zeros, codes] = block_at(format, blocks, b);
         panel[scales + row * 2..][..2].copy_from_slice(&block.scale.to_le_bytes());
         panel[zeros + row * 2..][..2].copy_from_slice(&block.zero.to_le_bytes());
         for (k, code) in block.codes.iter().enumerate() {
@@ -175,7 +178,7 @@ pub(super) fn extract_row(
         return Ok(());
     }
     for b in 0..k / BLOCK {
-        let [scales, zeros, codes] = block_at(r, k / BLOCK, b);
+        let [scales, zeros, codes] = block_at(format, k / BLOCK, b);
         let [scale, zero] = [scales, zeros].map(|at| load_f16(&panel[at + row * 2..]));
         for k in 0..BLOCK {
             let (at, high) = code_at(r, row, k);
@@ -204,18 +207,15 @@ pub fn read_row_in_8_bits(
     }
 }
 
-/// What weights become in the format, then on one scale by chunk.
-pub(super) fn simulate_one_scale(
-    format: &PackedBlockQuantFormat,
-    tensor: Tensor,
-) -> TractResult<Tensor> {
+/// What weights become in the format, then on one scale by chunk if kernels do so.
+pub(super) fn simulate(format: &PackedBlockQuantFormat, tensor: Tensor) -> TractResult<Tensor> {
     let dt = tensor.datum_type();
     let k = tensor.shape()[tensor.rank() - 1];
     let mut tensor = tensor.cast_to_dt(f32::datum_type())?.into_owned();
     let bq = &*format.bq;
     for row in tensor.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?.chunks_mut(k.max(1)) {
         let quant = bq.quant_f32(row)?;
-        if in_4_bits(bq) {
+        if in_4_bits(bq) && format.one_scale {
             let blocks: Vec<Block> = quant
                 .chunks_exact(bq.block_bytes())
                 .flat_map(|quant| blocks_of(bq, quant))
@@ -269,11 +269,12 @@ mod tests {
     #[test]
     fn weights_are_read_back() -> TractResult<()> {
         let (m, k) = (21, 3 * CHUNK);
-        for bq in FORMATS {
+        let ways = [PackedBlockQuantFormat::by_chunks, PackedBlockQuantFormat::by_groups];
+        for (bq, by) in FORMATS.into_iter().cartesian_product(ways) {
             let quant = bq.quant_f32(&values(m, k))?;
             let expected = bq.dequant_f32(&quant)?;
             let expected = expected.try_as_plain_ram()?.as_slice::<f32>()?;
-            let format = PackedBlockQuantFormat::by_chunks(bq, 16);
+            let format = by(bq, 16);
             let packed = format.pack(&quant, k)?;
             assert_eq!(format.mem_size(k.to_dim(), m.to_dim()), packed.packed.len().to_dim());
             for mn in 0..m {
