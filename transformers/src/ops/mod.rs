@@ -18,6 +18,7 @@ pub mod streamed_sdpa;
 #[cfg(test)]
 mod test_utils;
 pub mod window_kv_cache;
+pub mod window_sdpa;
 
 // Re-export ops that moved to core
 pub mod rms_norm {

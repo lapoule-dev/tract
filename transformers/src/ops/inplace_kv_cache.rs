@@ -19,7 +19,6 @@ use tract_nnef::tract_ndarray::{Array4, ArrayView4, Ix4};
 
 use crate::ops::dyn_kv_cache::{DynKeyValueCache, DynKeyValueCacheState};
 use crate::ops::flash_sdpa::{FlashSdpaOp, Number, Part};
-use crate::ops::sdpa::Sdpa;
 
 /// Geometric-growth in-place cache along `axis`.
 #[derive(Clone, Debug)]
@@ -170,6 +169,9 @@ pub struct InPlaceKvSdpa {
     /// Sequence axis to grow (2 for `[B, H, S, D]`).
     pub axis: usize,
     pub causal: bool,
+    /// How many positions a token sees at most, its own and those before, without a mask. All are
+    /// held: a sequence may go back.
+    pub window: Option<usize>,
     pub scale: Option<f32>,
     /// What the keys and the values are held in, f32 or f16.
     pub cache_dt: DatumType,
@@ -182,8 +184,8 @@ impl Op for InPlaceKvSdpa {
     }
     fn info(&self) -> TractResult<Vec<String>> {
         Ok(vec![format!(
-            "axis={}, causal={}, scale={:?}, cache={:?}",
-            self.axis, self.causal, self.scale, self.cache_dt
+            "axis={}, causal={}, window={:?}, scale={:?}, cache={:?}",
+            self.axis, self.causal, self.window, self.scale, self.cache_dt
         )])
     }
     op_as_typed_op!();
@@ -197,6 +199,7 @@ impl EvalOp for InPlaceKvSdpa {
             past_sequence_fact: self.past_sequence_fact.clone(),
             axis: self.axis,
             causal: self.causal,
+            window: self.window,
             scale: self.scale,
             sequences: vec![KeysValues::new(self.axis, self.cache_dt)],
         })))
@@ -231,6 +234,7 @@ pub struct InPlaceKvSdpaState {
     past_sequence_fact: TypedFact,
     axis: usize,
     causal: bool,
+    window: Option<usize>,
     scale: Option<f32>,
     sequences: Vec<KeysValues>,
 }
@@ -256,7 +260,7 @@ impl InPlaceKvSdpaState {
                 })
             })
             .collect::<TractResult<Vec<_>>>()?;
-        let flash = FlashSdpaOp { causal: self.causal, scale: self.scale };
+        let flash = FlashSdpaOp { causal: self.causal, window: self.window, scale: self.scale };
         Ok(flash.attend_parts(q, &parts))
     }
 
@@ -440,7 +444,7 @@ fn mask_as_4d(mask: &TValue, q_len: usize, kv_len: usize) -> TractResult<Array4<
 /// the output of a single-consumer `DynKeyValueCache` on the same axis; an explicit mask
 /// rides along as the fused op's fourth input.
 ///
-/// Called from [`Sdpa::codegen`], so it never touches the decluttered form NNEF
+/// Called from the `codegen` of [`Sdpa`] and of [`WindowSdpa`], so it never touches the decluttered form NNEF
 /// serializes, and a backend that claimed the pattern earlier — every GPU transform runs
 /// before optimize — leaves nothing here to match. `fuse_kv_cache_broadcast_rule` has
 /// stripped the GQA unsqueeze/broadcast/reshape chain by then, and `InPlaceKvSdpa` does
@@ -453,7 +457,7 @@ fn mask_as_4d(mask: &TValue, q_len: usize, kv_len: usize) -> TractResult<Array4<
 pub fn fuse_inplace_kv_sdpa(
     model: &TypedModel,
     node: &TypedNode,
-    op: &Sdpa,
+    FlashSdpaOp { causal, window, scale }: FlashSdpaOp,
 ) -> TractResult<Option<TypedModelPatch>> {
     // (Q, K, V), with or without an explicit mask
     if !matches!(node.inputs.len(), 3 | 4) {
@@ -474,7 +478,6 @@ pub fn fuse_inplace_kv_sdpa(
         return Ok(None);
     }
 
-    let scale = op.scale.as_ref().map(|t| t.cast_to_scalar::<f32>()).transpose()?;
     let q_outlet = node.inputs[0];
     let k_new = k_node.inputs[0];
     let v_new = v_node.inputs[0];
@@ -490,7 +493,8 @@ pub fn fuse_inplace_kv_sdpa(
             name: kc.name.clone(),
             past_sequence_fact: kc.past_sequence_fact.clone(),
             axis: kc.axis,
-            causal: op.is_causal,
+            causal,
+            window,
             scale,
             cache_dt: if TRACT_KV_CACHE_F16.get() { f16::datum_type() } else { f32::datum_type() },
         },
@@ -503,6 +507,7 @@ pub fn fuse_inplace_kv_sdpa(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::sdpa::Sdpa;
     use tract_nnef::tract_core::ops::array::TypedConcat;
     use tract_nnef::tract_ndarray::{Array4, ArrayView4, s};
 
@@ -521,6 +526,7 @@ mod tests {
             past_sequence_fact: f32::fact([1usize, 2, 0, 16].as_ref()),
             axis: 2,
             causal,
+            window: None,
             scale: None,
             cache_dt: f32::datum_type(),
         }
@@ -897,7 +903,7 @@ mod tests {
         let turn = TurnState::default();
         let mut state = op.state(&EvalContext::out_of_plan())?.unwrap();
         let _turn = turn;
-        let flash = FlashSdpaOp { causal, scale: None };
+        let flash = FlashSdpaOp { causal, window: None, scale: None };
 
         let mut kc: Option<Tensor> = None;
         let mut vc: Option<Tensor> = None;
@@ -982,7 +988,7 @@ mod tests {
         let runnable = model.into_runnable()?;
         let mut rt = runnable.spawn()?;
 
-        let flash = FlashSdpaOp { causal: false, scale: None };
+        let flash = FlashSdpaOp { causal: false, window: None, scale: None };
         let mut kc: Option<Tensor> = None;
         let mut vc: Option<Tensor> = None;
         let mut snews = vec![3usize];
@@ -1093,7 +1099,7 @@ mod tests {
         // Behavioral: the optimized model runs and matches the baseline over decode.
         let runnable = model.into_runnable()?;
         let mut rt = runnable.spawn()?;
-        let flash = FlashSdpaOp { causal: false, scale: None };
+        let flash = FlashSdpaOp { causal: false, window: None, scale: None };
         let mut kacc: Option<Tensor> = None;
         let mut vacc: Option<Tensor> = None;
         let mut snews = vec![3usize];
@@ -1165,7 +1171,7 @@ mod tests {
                 start.elapsed().as_secs_f64() * 1e3
             };
 
-            let flash = FlashSdpaOp { causal: false, scale: None };
+            let flash = FlashSdpaOp { causal: false, window: None, scale: None };
             let t_base = {
                 let mut kc: Option<Tensor> = None;
                 let mut vc: Option<Tensor> = None;

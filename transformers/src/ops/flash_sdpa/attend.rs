@@ -25,6 +25,8 @@ pub(super) enum Sight<'a> {
     All,
     /// Up to the position given for the first query, and one more for each query after it.
     UpTo(isize),
+    /// The same, and no more than this many positions, the last ones.
+    Last(isize, usize),
     /// What to add to the scores, `len` numbers for each query.
     Mask(&'a [f32]),
 }
@@ -152,6 +154,11 @@ unsafe fn weigh<V: Vector>(
     query: usize,
     len: usize,
 ) {
+    if let Sight::Last(_, window) = sight {
+        // Whoever slices these positions off, the others stay in the same lanes, for the same sums.
+        let gone = scores.len().saturating_sub(*window);
+        scores[..gone].fill(f32::NEG_INFINITY);
+    }
     if let Sight::Mask(mask) = sight {
         for (score, mask) in scores.iter_mut().zip(&mask[query * len..]) {
             *score = if is_hidden(*mask) { f32::NEG_INFINITY } else { *score * scale + mask };
@@ -172,7 +179,9 @@ unsafe fn attend_with<V: Vector, T: Number>(
     // How many positions a query has to go through: nothing is visible past them. A mask that
     // hides what comes after each token, as those of language models do, saves half of a prompt.
     let seen = |query: usize| match sight {
-        Sight::UpTo(first) => (first + query as isize).clamp(0, len as isize) as usize,
+        Sight::UpTo(first) | Sight::Last(first, _) => {
+            (first + query as isize).clamp(0, len as isize) as usize
+        }
         Sight::Mask(mask) => {
             let mask = &mask[query * len..][..len];
             len - mask.iter().rev().take_while(|mask| is_hidden(**mask)).count()
@@ -352,6 +361,9 @@ mod tests {
                 Sight::All,
                 Sight::UpTo(last + 1),
                 Sight::UpTo(-1),
+                Sight::Last(last + 1, 1),
+                Sight::Last(last + 1, len / 2 + 1),
+                Sight::Last(last / 2, 9),
                 Sight::Mask(mask),
                 Sight::Mask(ends),
             ] {
@@ -366,6 +378,13 @@ mod tests {
                                     Sight::All => 0.,
                                     Sight::UpTo(n) if (k as isize) < n + q as isize => 0.,
                                     Sight::UpTo(_) => f64::NEG_INFINITY,
+                                    Sight::Last(n, window) => {
+                                        let end = (n + q as isize).clamp(0, len as isize);
+                                        match (0..end).contains(&(k as isize)) {
+                                            true if k as isize >= end - *window as isize => 0.,
+                                            _ => f64::NEG_INFINITY,
+                                        }
+                                    }
                                     Sight::Mask(m) if m[q * len + k] < -65503. => f64::NEG_INFINITY,
                                     Sight::Mask(m) => m[q * len + k] as f64,
                                 };
@@ -399,6 +418,7 @@ mod tests {
                         let sight = match &sight {
                             Sight::All => Sight::All,
                             Sight::UpTo(first) => Sight::UpTo(first + q as isize),
+                            Sight::Last(first, window) => Sight::Last(first + q as isize, *window),
                             Sight::Mask(mask) => Sight::Mask(&mask[q * len..][..len]),
                         };
                         let mut alone = vec![f32::NAN; dim];
