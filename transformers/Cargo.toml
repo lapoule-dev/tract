@@ -26,4 +26,5 @@ tract-nnef.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
+tract-linalg = { workspace = true, features = [ "multithread-mm" ] }
 tract-data = { workspace = true, features = ["npz"] }
