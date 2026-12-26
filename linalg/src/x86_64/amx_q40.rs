@@ -73,7 +73,7 @@ impl PackedWide {
 
     fn row(data: &EagerPackedInput, mn: usize, write: impl FnMut(usize, f32)) {
         let panel = &data.packed[mn / MR * data.panel_bytes..][..data.panel_bytes];
-        read_row_in_8_bits(panel, MR, mn % MR, data.k(), write);
+        read_row_in_8_bits(panel, MR, 4, mn % MR, data.k(), write);
     }
 }
 

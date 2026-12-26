@@ -9,7 +9,7 @@
 //! widened as they are read: packing puts them in 8 bits, on one scale by chunk.
 
 use super::opaque::load_f16;
-use super::q4_0_dot::{BLOCK, CHUNK, GROUP, code_at, weight_chunks_bytes};
+use super::q4_0_dot::{BLOCK, CHUNK, code_at, weight_chunks_bytes};
 use super::*;
 use crate::mmm::PackedExoticFact;
 
@@ -98,7 +98,7 @@ pub(super) fn pack_weights(
         if in_4_bits(bq) {
             pack_row_in_4_bits(format, input, panel, row % r);
         } else {
-            pack_row_in_8_bits(bq, input, panel, r, row % r, k);
+            pack_row_in_8_bits(format, input, panel, row % r, k);
         }
     }
     Ok(EagerPackedInput {
@@ -128,20 +128,20 @@ fn pack_row_in_4_bits(format: &PackedBlockQuantFormat, input: &[u8], panel: &mut
         panel[scales + row * 2..][..2].copy_from_slice(&block.scale.to_le_bytes());
         panel[zeros + row * 2..][..2].copy_from_slice(&block.zero.to_le_bytes());
         for (k, code) in block.codes.iter().enumerate() {
-            let (at, high) = code_at(r, row, k);
+            let (at, high) = code_at(format, row, k);
             panel[codes + at] |= if high { code << 4 } else { *code };
         }
     }
 }
 
 fn pack_row_in_8_bits(
-    bq: &dyn BlockQuant,
+    format: &PackedBlockQuantFormat,
     input: &[u8],
     panel: &mut [u8],
-    r: usize,
     row: usize,
     k: usize,
 ) {
+    let (bq, r, per_group) = (&*format.bq, format.r, format.group);
     let mut values = [0f32; CHUNK];
     let (len, bytes) = (bq.block_len(), bq.block_bytes());
     for k0 in (0..k).step_by(CHUNK) {
@@ -153,8 +153,8 @@ fn pack_row_in_8_bits(
         let to_code = if max > 0. { 127. / max } else { 0. };
         let chunk = &mut panel[weight_chunks_bytes(r, k0)..];
         chunk[row * 4..][..4].copy_from_slice(&(max / 127.).to_le_bytes());
-        for (group, values) in values.chunks_exact(GROUP).enumerate() {
-            let codes = &mut chunk[r * 4 + (group * r + row) * GROUP..][..GROUP];
+        for (group, values) in values.chunks_exact(per_group).enumerate() {
+            let codes = &mut chunk[r * 4 + (group * r + row) * per_group..][..per_group];
             for (code, value) in codes.iter_mut().zip(values) {
                 *code = (value * to_code).round_ties_even() as i8 as u8;
             }
@@ -174,14 +174,14 @@ pub(super) fn extract_row(
     let row = mn % r;
     let panel = &value.packed[mn / r * value.panel_bytes..][..value.panel_bytes];
     if !in_4_bits(&*format.bq) {
-        read_row_in_8_bits(panel, r, row, k, write);
+        read_row_in_8_bits(panel, r, format.group, row, k, write);
         return Ok(());
     }
     for b in 0..k / BLOCK {
         let [scales, zeros, codes] = block_at(format, k / BLOCK, b);
         let [scale, zero] = [scales, zeros].map(|at| load_f16(&panel[at + row * 2..]));
         for k in 0..BLOCK {
-            let (at, high) = code_at(r, row, k);
+            let (at, high) = code_at(format, row, k);
             let byte = panel[codes + at];
             let code = if high { byte >> 4 } else { byte & 0xf };
             write(b * BLOCK + k, (code as i32 - 8) as f32 * scale + zero);
@@ -194,6 +194,7 @@ pub(super) fn extract_row(
 pub fn read_row_in_8_bits(
     panel: &[u8],
     r: usize,
+    group: usize,
     row: usize,
     k: usize,
     mut write: impl FnMut(usize, f32),
@@ -202,7 +203,7 @@ pub fn read_row_in_8_bits(
         let chunk = &panel[weight_chunks_bytes(r, k / CHUNK * CHUNK)..];
         let scale = f32::from_le_bytes(chunk[row * 4..][..4].try_into().unwrap());
         let k_in = k % CHUNK;
-        let code = chunk[r * 4 + (k_in / GROUP * r + row) * GROUP + k_in % GROUP];
+        let code = chunk[r * 4 + (k_in / group * r + row) * group + k_in % group];
         write(k, code as i8 as f32 * scale);
     }
 }
@@ -269,12 +270,14 @@ mod tests {
     #[test]
     fn weights_are_read_back() -> TractResult<()> {
         let (m, k) = (21, 3 * CHUNK);
-        let ways = [PackedBlockQuantFormat::by_chunks, PackedBlockQuantFormat::by_groups];
-        for (bq, by) in FORMATS.into_iter().cartesian_product(ways) {
+        for (bq, way) in FORMATS.into_iter().cartesian_product([0, 4, 8]) {
             let quant = bq.quant_f32(&values(m, k))?;
             let expected = bq.dequant_f32(&quant)?;
             let expected = expected.try_as_plain_ram()?.as_slice::<f32>()?;
-            let format = by(bq, 16);
+            let format = match way {
+                0 => PackedBlockQuantFormat::by_chunks(bq, 16),
+                group => PackedBlockQuantFormat::by_groups(bq, 16, group),
+            };
             let packed = format.pack(&quant, k)?;
             assert_eq!(format.mem_size(k.to_dim(), m.to_dim()), packed.packed.len().to_dim());
             for mn in 0..m {

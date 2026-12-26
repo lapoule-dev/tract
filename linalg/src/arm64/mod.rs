@@ -276,6 +276,27 @@ pub fn has_bf16() -> bool {
     false
 }
 
+/// FEAT_I8MM (SMMLA), ARMv8.6 and optional from ARMv8.2.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn has_i8mm() -> bool {
+    apple_sysctl_u64("hw.optional.arm.FEAT_I8MM").is_some_and(|v| v != 0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn has_i8mm() -> bool {
+    const HWCAP2_I8MM: u64 = 1 << 13;
+    const AT_HWCAP2: u64 = 26;
+    unsafe extern "C" {
+        fn getauxval(t: u64) -> u64;
+    }
+    unsafe { (getauxval(AT_HWCAP2) & HWCAP2_I8MM) != 0 }
+}
+
+#[cfg(not(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64")))]
+pub fn has_i8mm() -> bool {
+    false
+}
+
 // FEAT_DotProd (SDOT/UDOT), ARMv8.2. TRACT_DOTPROD_DISABLE=1 forces it off so
 // callers can A/B the SDOT kernel against the SMLAL 8x8 fallback on one binary.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -627,6 +648,9 @@ pub fn isa_set() -> crate::isa::IsaSet {
     }
     if has_dotprod() {
         set = set.with(Isa::Aarch64DotProd);
+    }
+    if has_i8mm() {
+        set = set.with(Isa::Aarch64I8mm);
     }
     #[cfg(tract_arm64_bf16)]
     if has_bf16() {
