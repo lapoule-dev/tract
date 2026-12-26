@@ -7,14 +7,14 @@ use crate::block_quant::q4_0_dot::{F16, F32, run, with_packings};
 use crate::block_quant::{Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0};
 
 /// Codes in 4 bits around their zero, and a scale for each block.
-const FROM_Q4_0: usize = 0;
+pub(super) const FROM_Q4_0: usize = 0;
 /// Codes in 4 bits, a scale for each block and what their middle is worth.
-const FROM_4_BITS: usize = 1;
+pub(super) const FROM_4_BITS: usize = 1;
 /// Codes in 8 bits, on the scale of their chunk.
-const FROM_8_BITS: usize = 2;
+pub(super) const FROM_8_BITS: usize = 2;
 
 #[cfg(target_arch = "aarch64")]
-mod sdot {
+pub(super) mod sdot {
     use super::{FROM_4_BITS, FROM_8_BITS, FROM_Q4_0};
     use crate::block_quant::ggml_dot::zeros_block_bytes;
     use crate::block_quant::q4_0_dot::{
@@ -24,7 +24,11 @@ mod sdot {
 
     /// `acc += codes . group`, by lanes of 4. The intrinsic is not in every rustc we support.
     #[inline(always)]
-    unsafe fn dot(acc: int32x4_t, codes: int8x16_t, group: int8x16_t) -> int32x4_t {
+    pub(in super::super) unsafe fn dot(
+        acc: int32x4_t,
+        codes: int8x16_t,
+        group: int8x16_t,
+    ) -> int32x4_t {
         let mut acc = acc;
         unsafe {
             std::arch::asm!(
@@ -96,16 +100,16 @@ mod sdot {
     }
 
     /// A block of 16 rows.
-    struct Block {
+    pub(in super::super) struct Block {
         scales: [float32x4_t; 4],
         /// What code 8 is worth over 8, that sums come with.
         zeros: [float32x4_t; 4],
-        codes: *const u8,
+        pub(in super::super) codes: *const u8,
     }
 
     /// The block `b` of the panel at `pa`.
     #[inline(always)]
-    unsafe fn block<const FROM: usize>(pa: *const u8, b: usize) -> Block {
+    pub(in super::super) unsafe fn block<const FROM: usize>(pa: *const u8, b: usize) -> Block {
         unsafe {
             let mut zeros = [vdupq_n_f32(0.); 4];
             match FROM {
@@ -130,7 +134,7 @@ mod sdot {
 
     /// Adds the sums of a block by a column to 16 rows. `zero` is 8 times the sum of the column.
     #[inline(always)]
-    unsafe fn add_sums<const FROM: usize>(
+    pub(in super::super) unsafe fn add_sums<const FROM: usize>(
         acc: &mut [float32x4_t; 4],
         sums: [int32x4_t; 4],
         block: &Block,
@@ -186,6 +190,27 @@ mod sdot {
         }
     }
 
+    /// Adds four columns of 16 rows to the rows of `ab`.
+    #[inline(always)]
+    pub(in super::super) unsafe fn add_columns(
+        acc: &[[float32x4_t; 4]; 4],
+        ab: &mut [[f32; 4]; 16],
+    ) {
+        unsafe {
+            let mut by_col = [[0f32; 16]; 4];
+            for (col, acc) in by_col.iter_mut().zip(acc) {
+                for i in 0..4 {
+                    vst1q_f32(col.as_mut_ptr().add(i * 4), acc[i]);
+                }
+            }
+            for (row, ab) in ab.iter_mut().enumerate() {
+                for (col, ab) in ab.iter_mut().enumerate() {
+                    *ab += by_col[col][row];
+                }
+            }
+        }
+    }
+
     pub unsafe fn add_blocks_16x4<const FROM: usize>(
         pa: *const u8,
         pb: *const u8,
@@ -215,23 +240,13 @@ mod sdot {
                     add_sums::<FROM>(&mut acc[col], sums[col], &block, scale, zero);
                 }
             }
-            let mut by_col = [[0f32; 16]; 4];
-            for (col, acc) in by_col.iter_mut().zip(acc) {
-                for i in 0..4 {
-                    vst1q_f32(col.as_mut_ptr().add(i * 4), acc[i]);
-                }
-            }
-            for (row, ab) in ab.iter_mut().enumerate() {
-                for (col, ab) in ab.iter_mut().enumerate() {
-                    *ab += by_col[col][row];
-                }
-            }
+            add_columns(&acc, ab);
         }
     }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-mod sdot {
+pub(super) mod sdot {
     pub unsafe fn add_blocks_16x1<const FROM: usize>(
         _: *const u8,
         _: *const u8,
@@ -251,7 +266,7 @@ mod sdot {
 }
 
 /// By packing, as the kernels below have them: each format by activations in f32, then in f16.
-const fn weights_of(packing: usize) -> usize {
+pub(super) const fn weights_of(packing: usize) -> usize {
     match packing {
         F32 | F16 => FROM_Q4_0,
         3..=6 => FROM_4_BITS,
@@ -281,35 +296,35 @@ unsafe fn kernel_16x4(op: *const crate::mmm::FusedKerSpec<f32>) -> isize {
 
 // Above every kernel that reads these weights as floats, whatever its instruction set.
 MMMRustKernel!(aarch64; kernel_16x1 => arm64dot_mmm_q40_16x1<f32>(16, 1) isa(Aarch64DotProd)
-    packing[1] = q40f32 => |k| with_packings(k, &Q4_0, f32::datum_type());
-    packing[2] = q40f16 => |k| with_packings(k, &Q4_0, f16::datum_type());
-    packing[3] = q41f32 => |k| with_packings(k, &Q4_1, f32::datum_type());
-    packing[4] = q41f16 => |k| with_packings(k, &Q4_1, f16::datum_type());
-    packing[5] = q4kf32 => |k| with_packings(k, &Q4_K, f32::datum_type());
-    packing[6] = q4kf16 => |k| with_packings(k, &Q4_K, f16::datum_type());
-    packing[7] = q5kf32 => |k| with_packings(k, &Q5_K, f32::datum_type());
-    packing[8] = q5kf16 => |k| with_packings(k, &Q5_K, f16::datum_type());
-    packing[9] = q6kf32 => |k| with_packings(k, &Q6_K, f32::datum_type());
-    packing[10] = q6kf16 => |k| with_packings(k, &Q6_K, f16::datum_type());
-    packing[11] = q80f32 => |k| with_packings(k, &Q8_0, f32::datum_type());
-    packing[12] = q80f16 => |k| with_packings(k, &Q8_0, f16::datum_type());
+    packing[1] = q40f32 => |k| with_packings(k, &Q4_0, f32::datum_type(), 4);
+    packing[2] = q40f16 => |k| with_packings(k, &Q4_0, f16::datum_type(), 4);
+    packing[3] = q41f32 => |k| with_packings(k, &Q4_1, f32::datum_type(), 4);
+    packing[4] = q41f16 => |k| with_packings(k, &Q4_1, f16::datum_type(), 4);
+    packing[5] = q4kf32 => |k| with_packings(k, &Q4_K, f32::datum_type(), 4);
+    packing[6] = q4kf16 => |k| with_packings(k, &Q4_K, f16::datum_type(), 4);
+    packing[7] = q5kf32 => |k| with_packings(k, &Q5_K, f32::datum_type(), 4);
+    packing[8] = q5kf16 => |k| with_packings(k, &Q5_K, f16::datum_type(), 4);
+    packing[9] = q6kf32 => |k| with_packings(k, &Q6_K, f32::datum_type(), 4);
+    packing[10] = q6kf16 => |k| with_packings(k, &Q6_K, f16::datum_type(), 4);
+    packing[11] = q80f32 => |k| with_packings(k, &Q8_0, f32::datum_type(), 4);
+    packing[12] = q80f16 => |k| with_packings(k, &Q8_0, f16::datum_type(), 4);
     boost(|| 1000)
     store(f16)
 );
 
 MMMRustKernel!(aarch64; kernel_16x4 => arm64dot_mmm_q40_16x4<f32>(16, 4) isa(Aarch64DotProd)
-    packing[1] = q40f32 => |k| with_packings(k, &Q4_0, f32::datum_type());
-    packing[2] = q40f16 => |k| with_packings(k, &Q4_0, f16::datum_type());
-    packing[3] = q41f32 => |k| with_packings(k, &Q4_1, f32::datum_type());
-    packing[4] = q41f16 => |k| with_packings(k, &Q4_1, f16::datum_type());
-    packing[5] = q4kf32 => |k| with_packings(k, &Q4_K, f32::datum_type());
-    packing[6] = q4kf16 => |k| with_packings(k, &Q4_K, f16::datum_type());
-    packing[7] = q5kf32 => |k| with_packings(k, &Q5_K, f32::datum_type());
-    packing[8] = q5kf16 => |k| with_packings(k, &Q5_K, f16::datum_type());
-    packing[9] = q6kf32 => |k| with_packings(k, &Q6_K, f32::datum_type());
-    packing[10] = q6kf16 => |k| with_packings(k, &Q6_K, f16::datum_type());
-    packing[11] = q80f32 => |k| with_packings(k, &Q8_0, f32::datum_type());
-    packing[12] = q80f16 => |k| with_packings(k, &Q8_0, f16::datum_type());
+    packing[1] = q40f32 => |k| with_packings(k, &Q4_0, f32::datum_type(), 4);
+    packing[2] = q40f16 => |k| with_packings(k, &Q4_0, f16::datum_type(), 4);
+    packing[3] = q41f32 => |k| with_packings(k, &Q4_1, f32::datum_type(), 4);
+    packing[4] = q41f16 => |k| with_packings(k, &Q4_1, f16::datum_type(), 4);
+    packing[5] = q4kf32 => |k| with_packings(k, &Q4_K, f32::datum_type(), 4);
+    packing[6] = q4kf16 => |k| with_packings(k, &Q4_K, f16::datum_type(), 4);
+    packing[7] = q5kf32 => |k| with_packings(k, &Q5_K, f32::datum_type(), 4);
+    packing[8] = q5kf16 => |k| with_packings(k, &Q5_K, f16::datum_type(), 4);
+    packing[9] = q6kf32 => |k| with_packings(k, &Q6_K, f32::datum_type(), 4);
+    packing[10] = q6kf16 => |k| with_packings(k, &Q6_K, f16::datum_type(), 4);
+    packing[11] = q80f32 => |k| with_packings(k, &Q8_0, f32::datum_type(), 4);
+    packing[12] = q80f16 => |k| with_packings(k, &Q8_0, f16::datum_type(), 4);
     boost(|| 1000)
     store(f16)
 );

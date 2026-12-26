@@ -222,8 +222,8 @@ pub struct PackedBlockQuantFormat {
     pub r: usize,
     pub zip: usize,
     pub scales_at_end: bool,
-    /// Codes by groups of four `k` for integer dot products, see [`q4_0_dot`].
-    pub by_groups: bool,
+    /// Codes by groups of this many `k` for integer dot products, see [`q4_0_dot`]. None if 0.
+    pub group: usize,
     /// Groups for kernels that put the codes of several blocks on one scale: these blocks have
     /// their scales first, then their codes.
     pub one_scale: bool,
@@ -235,7 +235,7 @@ impl PartialEq for PackedBlockQuantFormat {
             && self.r == other.r
             && self.zip == other.zip
             && self.scales_at_end == other.scales_at_end
-            && self.by_groups == other.by_groups
+            && self.group == other.group
             && self.one_scale == other.one_scale
     }
 }
@@ -251,8 +251,8 @@ impl Display for PackedBlockQuantFormat {
         if self.scales_at_end {
             write!(f, "Se")?;
         }
-        if self.by_groups {
-            write!(f, "G4")?;
+        if self.group != 0 {
+            write!(f, "G{}", self.group)?;
         }
         if self.one_scale {
             write!(f, "C{}", q4_0_dot::CHUNK)?;
@@ -274,23 +274,23 @@ impl PackedBlockQuantFormat {
             r,
             zip,
             scales_at_end,
-            by_groups: false,
+            group: 0,
             one_scale: false,
         }
     }
 
     /// The layout of [`q4_0_dot`], or that of [`ggml_dot`] for the other formats of ggml.
-    pub fn by_groups(bq: &dyn BlockQuant, r: usize) -> Self {
-        PackedBlockQuantFormat { by_groups: true, ..Self::new(bq, r, 0, false) }
+    pub fn by_groups(bq: &dyn BlockQuant, r: usize, group: usize) -> Self {
+        PackedBlockQuantFormat { group, ..Self::new(bq, r, 0, false) }
     }
 
     /// The same, for kernels that put the codes of a chunk on one scale as they read them.
     pub fn by_chunks(bq: &dyn BlockQuant, r: usize) -> Self {
-        PackedBlockQuantFormat { by_groups: true, one_scale: true, ..Self::new(bq, r, 0, false) }
+        PackedBlockQuantFormat { one_scale: true, ..Self::by_groups(bq, r, q4_0_dot::GROUP) }
     }
 
     fn by_ggml_dot(&self) -> bool {
-        self.by_groups && !(*self.bq).dyn_eq(&Q4_0)
+        self.group != 0 && !(*self.bq).dyn_eq(&Q4_0)
     }
 
     pub fn simulate_precision_loss(
@@ -305,7 +305,7 @@ impl PackedBlockQuantFormat {
         if self.by_ggml_dot() {
             return ggml_dot::pack_weights(self, input, k);
         }
-        if self.by_groups {
+        if self.group != 0 {
             return q4_0_dot::pack_weights(self, input, k);
         }
         self.bq.pack(input, k, self.r, self.zip, self.scales_at_end)
@@ -418,7 +418,7 @@ impl MMMInputFormat for PackedBlockQuantFormat {
             ensure!(slice.len() == data.fact.k);
             return ggml_dot::extract_row(self, data, mn, |k, x| slice[k] = f16::from_f32(x));
         }
-        if self.by_groups {
+        if self.group != 0 {
             ensure!(slice.len() == data.fact.k);
             return q4_0_dot::extract_row(self, data, mn, |k, x| slice[k] = f16::from_f32(x));
         }
@@ -435,7 +435,7 @@ impl MMMInputFormat for PackedBlockQuantFormat {
             ensure!(slice.len() == data.fact.k);
             return ggml_dot::extract_row(self, data, mn, |k, x| slice[k] = x);
         }
-        if self.by_groups {
+        if self.group != 0 {
             ensure!(slice.len() == data.fact.k);
             return q4_0_dot::extract_row(self, data, mn, |k, x| slice[k] = x);
         }

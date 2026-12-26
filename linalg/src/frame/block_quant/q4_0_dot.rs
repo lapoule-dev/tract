@@ -1,5 +1,6 @@
 //! Q4_0 weights multiplied in integers: the 4-bit codes by activations rounded to 8 bits, over
-//! groups of four `k`, which is what one lane of SDOT or of VPDPBUSD sums.
+//! groups of four `k`, which is what one lane of SDOT or of VPDPBUSD sums, or of eight, which is
+//! what one of SMMLA does.
 //!
 //! The codes stay between 0 and 15, their zero at 8. It comes out as `8 * sum(activations)`,
 //! which the packing of the activations computes once by block and column.
@@ -11,7 +12,7 @@ use crate::mmm::{PackedExoticFact, PackedMatrixStorage};
 
 /// Values of `k` which share a scale, in the weights and in the activations.
 pub const BLOCK: usize = 32;
-/// Values of `k` which one lane sums.
+/// Values of `k` which one lane sums, but for SMMLA.
 pub const GROUP: usize = 4;
 
 /// Bytes of a block of the weights, for `r` rows: the scales in f16, then the codes.
@@ -23,9 +24,9 @@ pub const fn weight_block_bytes(r: usize) -> usize {
 ///
 /// The low halves of the bytes of a group are the first half of the rows, the high ones the rest,
 /// so that a mask and a shift give two whole vectors.
-pub(super) fn code_at(r: usize, row: usize, k: usize) -> (usize, bool) {
-    let half = r / 2;
-    (k / GROUP * r * 2 + row % half * GROUP + k % GROUP, row >= half)
+pub(super) fn code_at(format: &PackedBlockQuantFormat, row: usize, k: usize) -> (usize, bool) {
+    let (half, group) = (format.r / 2, format.group);
+    ((k / group * half + row % half) * group + k % group, row >= half)
 }
 
 /// Where the scales and the codes of a block are in a panel of `blocks` of them. By chunks, all the
@@ -68,7 +69,7 @@ pub(super) fn pack_weights(
             // ggml order: the low halves are the first 16 values, the high halves the others.
             for (ix, byte) in quant[2..].iter().enumerate() {
                 for (k, code) in [(ix, byte & 0xf), (ix + BLOCK / 2, byte >> 4)] {
-                    let (at, high) = code_at(r, row, k);
+                    let (at, high) = code_at(format, row, k);
                     panel[codes + at] |= if high { code << 4 } else { code };
                 }
             }
@@ -100,7 +101,7 @@ pub(super) fn extract_row(
         let scale = f16::from_le_bytes([scale[0], scale[1]]).to_f32();
         let codes = &panel[codes..];
         for k in 0..BLOCK {
-            let (at, high) = code_at(r, row, k);
+            let (at, high) = code_at(format, row, k);
             let code = if high { codes[at] >> 4 } else { codes[at] & 0xf };
             write(b * BLOCK + k, (code as i32 - 8) as f32 * scale);
         }
@@ -248,7 +249,7 @@ struct Source<T> {
 }
 
 #[inline(always)]
-unsafe fn pack_activations<T: Activation>(
+unsafe fn pack_activations<T: Activation, const GROUP: usize>(
     src: &Source<T>,
     format: &PackedQ8Activations,
     panels: Range<usize>,
@@ -345,20 +346,21 @@ unsafe fn pack_chunks_avx512<T: Activation>(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn pack_activations_avx2<T: Activation>(
+unsafe fn pack_activations_avx2<T: Activation, const GROUP: usize>(
     src: &Source<T>,
     format: &PackedQ8Activations,
     panels: Range<usize>,
     dst: *mut u8,
 ) {
-    unsafe { pack_activations(src, format, panels, dst) }
+    unsafe { pack_activations::<T, GROUP>(src, format, panels, dst) }
 }
 
 /// How [`PackedQ8Activations`] go: groups of four `k` of all the columns side by side, or the
 /// values of a chunk of 16 columns, in tiles, after those of 16 others.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Layout {
-    BlocksByGroups,
+    /// Groups of as many `k` as told, 4 or 8.
+    BlocksByGroups(usize),
     ChunksByGroups,
     ChunksByColumns,
 }
@@ -377,7 +379,7 @@ impl PackedQ8Activations {
     }
 
     fn by_chunks(&self) -> bool {
-        self.layout != Layout::BlocksByGroups
+        !matches!(self.layout, Layout::BlocksByGroups(_))
     }
 
     /// Bytes for a column before the values of a chunk.
@@ -421,15 +423,24 @@ impl PackedQ8Activations {
                 pack_chunks(&src, self, panels, dst);
                 return Ok(());
             }
+            let by_8 = self.layout == Layout::BlocksByGroups(8);
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("fma")
                 && is_x86_feature_detected!("f16c")
             {
-                pack_activations_avx2(&src, self, panels, dst);
+                if by_8 {
+                    pack_activations_avx2::<T, 8>(&src, self, panels, dst);
+                } else {
+                    pack_activations_avx2::<T, 4>(&src, self, panels, dst);
+                }
                 return Ok(());
             }
-            pack_activations(&src, self, panels, dst);
+            if by_8 {
+                pack_activations::<T, 8>(&src, self, panels, dst);
+            } else {
+                pack_activations::<T, 4>(&src, self, panels, dst);
+            }
             Ok(())
         })
     }
@@ -536,14 +547,15 @@ impl MMMInputFormat for PackedQ8Activations {
 pub const F32: usize = 1;
 pub const F16: usize = 2;
 
-/// Declares them on a kernel that reads the weights as they are kept.
+/// Declares them on a kernel that reads the weights as they are kept, by groups of `group` values.
 pub fn with_packings<const MR: usize, const NR: usize>(
     k: crate::mmm::DynKernel<MR, NR, f32>,
     bq: &dyn BlockQuant,
     dt: DatumType,
+    group: usize,
 ) -> crate::mmm::DynKernel<MR, NR, f32> {
-    let weights = PackedBlockQuantFormat::by_groups(bq, MR);
-    with_weights(k, weights, PackedQ8Activations::new(dt, NR, Layout::BlocksByGroups))
+    let weights = PackedBlockQuantFormat::by_groups(bq, MR, group);
+    with_weights(k, weights, PackedQ8Activations::new(dt, NR, Layout::BlocksByGroups(group)))
 }
 
 /// The same, for a kernel that puts the codes of a chunk on one scale.
@@ -616,7 +628,7 @@ mod test {
         let (mn, k) = (83, 2048 + 7);
         let values = (0..mn * k).map(|i| ((i * 37) % 1013) as f32 - 500.).collect_vec();
         let input = Tensor::from_shape(&[mn, k], &values)?;
-        let format = PackedQ8Activations::new(f32::datum_type(), 8, Layout::BlocksByGroups);
+        let format = PackedQ8Activations::new(f32::datum_type(), 8, Layout::BlocksByGroups(4));
         let pack = |executor| {
             multithread_tract_scope(executor, || format.prepare_one(&input, 1, 0))
                 .map(|p| p.downcast_ref::<EagerPackedInput>().unwrap().packed.as_bytes().to_vec())
@@ -641,7 +653,8 @@ mod test {
         let expected = Q4_0.dequant_f32(&quant)?;
         let expected = expected.try_as_plain_ram()?.as_slice::<f32>()?;
         for format in [
-            PackedBlockQuantFormat::by_groups(&Q4_0, 16),
+            PackedBlockQuantFormat::by_groups(&Q4_0, 16, 4),
+            PackedBlockQuantFormat::by_groups(&Q4_0, 16, 8),
             PackedBlockQuantFormat::by_chunks(&Q4_0, 16),
         ] {
             let packed = format.pack(&quant, k)?;

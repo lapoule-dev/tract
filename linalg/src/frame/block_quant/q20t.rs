@@ -324,7 +324,7 @@ impl<const QK: usize> BlockQuant for BaseQ2_0_T<QK> {
                     r,
                     zip,
                     scales_at_end,
-                    by_groups: false,
+                    group: 0,
                     one_scale: false,
                 }),
                 mn: m.to_dim(),
