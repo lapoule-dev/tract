@@ -227,6 +227,11 @@ impl InPlaceKvSdpaState {
         self.v.truncate(len);
     }
 
+    /// Forget everything, and give the memory back.
+    pub fn clear(&mut self) {
+        *self = KeysValues::new(self.k.axis);
+    }
+
     /// Copy of the keys and of the values of the positions of `range`.
     pub fn range(&self, range: std::ops::Range<usize>) -> TractResult<[Tensor; 2]> {
         Ok([self.k.range(range.clone())?, self.v.range(range)?])
