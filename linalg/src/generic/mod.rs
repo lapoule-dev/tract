@@ -2,6 +2,7 @@ pub mod bf16_bin;
 pub mod by_scalar;
 pub mod erf;
 pub mod exp;
+mod flash_attention;
 pub mod gelu;
 pub mod hardswish;
 pub mod leaky_relu;
