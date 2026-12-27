@@ -2,6 +2,7 @@
 
 pub(crate) mod vector;
 
+pub use vector::Number;
 use vector::Vector;
 
 /// Queries that go through the keys, then through the values, together.
@@ -10,9 +11,9 @@ const QUERIES: usize = 16;
 const POSITIONS: usize = 64;
 
 /// What the head reads. Keys and values are rows of `dim` numbers, `len` of them.
-pub struct Head<'a> {
-    pub keys: &'a [f32],
-    pub values: &'a [f32],
+pub struct Head<'a, T> {
+    pub keys: &'a [T],
+    pub values: &'a [T],
     pub dim: usize,
     pub len: usize,
     pub scale: f32,
@@ -29,7 +30,7 @@ pub enum Sight<'a> {
 
 /// Products of a query by four keys.
 #[inline(always)]
-unsafe fn dot_4<V: Vector>(query: &[f32], keys: [&[f32]; 4]) -> [f32; 4] {
+unsafe fn dot_4<V: Vector, T: Number>(query: &[f32], keys: [&[T]; 4]) -> [f32; 4] {
     unsafe {
         // Two sums for each key, for them not to wait for each other.
         let mut sums = [[V::zero(); 2]; 4];
@@ -39,7 +40,7 @@ unsafe fn dot_4<V: Vector>(query: &[f32], keys: [&[f32]; 4]) -> [f32; 4] {
                 let from = at + half * V::LANES;
                 let q = V::load(query.as_ptr().add(from));
                 for (sum, key) in sums.iter_mut().zip(&keys) {
-                    sum[half] = q.mul_add(V::load(key.as_ptr().add(from)), sum[half]);
+                    sum[half] = q.mul_add(T::load(key.as_ptr().add(from)), sum[half]);
                 }
             }
             at += 2 * V::LANES;
@@ -48,7 +49,7 @@ unsafe fn dot_4<V: Vector>(query: &[f32], keys: [&[f32]; 4]) -> [f32; 4] {
         for ((dot, [a, b]), key) in dots.iter_mut().zip(sums).zip(&keys) {
             *dot = a.add(b).sum();
             for at in at..query.len() {
-                *dot += query[at] * key[at];
+                *dot += query[at] * T::load::<f32>(&key[at]);
             }
         }
         dots
@@ -57,7 +58,7 @@ unsafe fn dot_4<V: Vector>(query: &[f32], keys: [&[f32]; 4]) -> [f32; 4] {
 
 /// `out += p * row`, for four rows.
 #[inline(always)]
-unsafe fn add_4<V: Vector>(out: &mut [f32], p: [f32; 4], rows: [&[f32]; 4]) {
+unsafe fn add_4<V: Vector, T: Number>(out: &mut [f32], p: [f32; 4], rows: [&[T]; 4]) {
     unsafe {
         let weights = [V::splat(p[0]), V::splat(p[1]), V::splat(p[2]), V::splat(p[3])];
         let mut at = 0;
@@ -65,14 +66,14 @@ unsafe fn add_4<V: Vector>(out: &mut [f32], p: [f32; 4], rows: [&[f32]; 4]) {
             let to = out.as_mut_ptr().add(at);
             let mut sum = V::load(to);
             for (weight, row) in weights.iter().zip(&rows) {
-                sum = weight.mul_add(V::load(row.as_ptr().add(at)), sum);
+                sum = weight.mul_add(T::load(row.as_ptr().add(at)), sum);
             }
             sum.store(to);
             at += V::LANES;
         }
         for at in at..out.len() {
             for (p, row) in p.iter().zip(&rows) {
-                out[at] += p * row[at];
+                out[at] += p * T::load::<f32>(&row[at]);
             }
         }
     }
@@ -151,8 +152,8 @@ fn is_hidden(mask: f32) -> bool {
 /// The processor must have the instructions of `V`. Whole rows are read and written, as [`attend`]
 /// checks that they are there.
 #[inline(always)]
-pub(crate) unsafe fn attend_with<V: Vector>(
-    head: &Head,
+pub(crate) unsafe fn attend_with<V: Vector, T: Number>(
+    head: &Head<T>,
     queries: &[f32],
     sight: &Sight,
     out: &mut [f32],
@@ -184,7 +185,7 @@ pub(crate) unsafe fn attend_with<V: Vector>(
                 for at in (start..end).step_by(4) {
                     // Past the end, the last one again.
                     let key = |n: usize| &keys[(at + n).min(end - 1) * dim..][..dim];
-                    let dots = unsafe { dot_4::<V>(query, [key(0), key(1), key(2), key(3)]) };
+                    let dots = unsafe { dot_4::<V, T>(query, [key(0), key(1), key(2), key(3)]) };
                     for (score, dot) in scores[at..end].iter_mut().zip(dots) {
                         *score = dot;
                     }
@@ -211,7 +212,7 @@ pub(crate) unsafe fn attend_with<V: Vector>(
                     let p = |n: usize| if at + n < end { scores[at + n] } else { 0. };
                     let value = |n: usize| &values[(at + n).min(end - 1) * dim..][..dim];
                     let rows = [value(0), value(1), value(2), value(3)];
-                    unsafe { add_4::<V>(out, [p(0), p(1), p(2), p(3)], rows) };
+                    unsafe { add_4::<V, T>(out, [p(0), p(1), p(2), p(3)], rows) };
                 }
             }
         }
@@ -221,13 +222,13 @@ pub(crate) unsafe fn attend_with<V: Vector>(
 /// Writes to `out` what the rows of `queries` read in the head, a row for each.
 ///
 /// Panics unless keys, values, queries and `out` are whole rows of `dim`, as many as announced.
-pub fn attend(head: &Head, queries: &[f32], sight: &Sight, out: &mut [f32]) {
+pub fn attend<T: Number>(head: &Head<T>, queries: &[f32], sight: &Sight, out: &mut [f32]) {
     let Head { keys, values, dim, len, .. } = *head;
     if dim == 0 || len == 0 {
         return out.fill(0.);
     }
     assert!(keys.len() == dim * len && values.len() == dim * len && queries.len() == out.len());
-    let run = crate::routines::attention_f32();
+    let run = crate::routines::attention::<T>();
     // SAFETY: the registry only gives kernels that this host runs, and the sizes are checked above.
     unsafe { run(head, queries, sight, out) }
 }
@@ -235,7 +236,8 @@ pub fn attend(head: &Head, queries: &[f32], sight: &Sight, out: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routines::{self, RoutineFactory};
+    use crate::routines;
+    use tract_data::prelude::f16;
 
     #[test]
     fn exponential_is_close() {
@@ -275,14 +277,46 @@ mod tests {
                     (0..len).map(move |k| if k < end { 0.25 } else { f32::NEG_INFINITY })
                 })
                 .collect();
-            let head = Head { keys: &keys, values: &values, dim, len, scale: 0.7 };
+            // The same in f16, the formula on what is left of them.
+            let halves = |x: &[f32]| x.iter().map(|x| f16::from_f32(*x)).collect::<Vec<_>>();
+            let back = |x: &[f16]| x.iter().map(|x| x.to_f32()).collect::<Vec<_>>();
+            let (keys_16, values_16) = (halves(&keys), halves(&values));
+            compare(
+                Head { keys: &keys, values: &values, dim, len, scale: 0.7 },
+                (&keys, &values),
+                &queries,
+                count,
+                &mask,
+                &ends,
+            );
+            compare(
+                Head { keys: &keys_16, values: &values_16, dim, len, scale: 0.7 },
+                (&back(&keys_16), &back(&values_16)),
+                &queries,
+                count,
+                &mask,
+                &ends,
+            );
+        }
+    }
+
+    fn compare<T: Number>(
+        head: Head<T>,
+        (keys, values): (&[f32], &[f32]),
+        queries: &[f32],
+        count: usize,
+        mask: &[f32],
+        ends: &[f32],
+    ) {
+        {
+            let (dim, len) = (head.dim, head.len);
             let last = len as isize - count as isize;
             for sight in [
                 Sight::All,
                 Sight::UpTo(last + 1),
                 Sight::UpTo(-1),
-                Sight::Mask(&mask),
-                Sight::Mask(&ends),
+                Sight::Mask(mask),
+                Sight::Mask(ends),
             ] {
                 let expected: Vec<f32> = (0..count)
                     .flat_map(|q| {
@@ -303,7 +337,6 @@ mod tests {
                             .collect();
                         let total: f64 = weights.iter().sum();
                         let total = if total == 0. { 1. } else { total };
-                        let (values, weights) = (&values, weights);
                         (0..dim)
                             .map(|d| {
                                 let sum: f64 =
@@ -321,13 +354,13 @@ mod tests {
                         assert!(error < 2e-6, "{name} {dim}x{len}x{count}: {got} {expected}");
                     }
                 };
-                check("dispatched", &|out| attend(&head, &queries, &sight, out));
+                check("dispatched", &|out| attend(&head, queries, &sight, out));
                 for routine in routines::declared() {
-                    if let RoutineFactory::AttentionF32 { name, run } = routine.factory
+                    if let Some(run) = T::kernel(&routine.factory)
                         && routine.runnable_on(&crate::isa::native())
                     {
                         // SAFETY: this host runs it, and the head has the sizes it says.
-                        check(name, &|out| unsafe { run(&head, &queries, &sight, out) });
+                        check(routine.name(), &|out| unsafe { run(&head, queries, &sight, out) });
                     }
                 }
             }
