@@ -78,6 +78,12 @@ pub trait MatMatMulKer: Clone + Debug + Send + Sync + 'static {
     fn stores_row_major_tile(&self) -> bool {
         false
     }
+
+    /// Whether the kernel computes the columns of use only, for a tile that overhangs C to the
+    /// right. It finds their count in bits 16 to 23 of the `packing` of `AddMatMul`, 0 for all.
+    fn live_cols(&self) -> bool {
+        false
+    }
 }
 
 type Kernel<Acc> = unsafe fn(&[FusedKerSpec<Acc>]) -> isize;
@@ -103,6 +109,8 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub boost: fn() -> isize,
     pub can_fuse: fn(&FusedSpec) -> bool,
     pub row_major_store: bool,
+    /// See [`MatMatMulKer::live_cols`].
+    pub live_cols: bool,
 }
 
 impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
@@ -124,6 +132,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             boost: || 0,
             can_fuse: |_| true,
             row_major_store: false,
+            live_cols: false,
         };
         kernel.with_packing(packing_a, packing_b)
     }
@@ -234,5 +243,9 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
 
     fn stores_row_major_tile(&self) -> bool {
         self.row_major_store
+    }
+
+    fn live_cols(&self) -> bool {
+        self.live_cols
     }
 }
