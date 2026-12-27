@@ -70,7 +70,7 @@ impl Vector for Neon {
 
     #[inline(always)]
     unsafe fn sum(self) -> f32 {
-        unsafe { vaddvq_f32(self.0) }
+        unsafe { vaddv_f32(vadd_f32(vget_low_f32(self.0), vget_high_f32(self.0))) }
     }
 
     #[inline(always)]
