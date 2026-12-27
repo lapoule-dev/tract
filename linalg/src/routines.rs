@@ -19,151 +19,132 @@
 //! carries no function at all. What a build could not assemble at all is not declared, so an
 //! absent candidate means "no such kernel", never "this toolchain skipped it".
 use crate::element_wise::{ElementWise, ElementWiseKer};
+use crate::frame::attention::{Head, Sight};
 use crate::isa::{Arch, Isa, IsaReq, IsaSet, LEVEL_BOOST};
 use crate::lut::Lut;
 use crate::reduce::{MapReduce, MapReduceKer, Reduce, ReduceKer};
 use tract_data::internal::*;
 
-/// A cell of the matrix closed on purpose: on machines offering `isa`, this kind runs the kernel
-/// named here, and a kernel written for that instruction set would not be an improvement.
-///
-/// Declared beside the kernels of the tree it speaks for, so a build carries it exactly when it
-/// carries them, and it pins its winner by name: a machine that resolves the kind to something
-/// else is a different verdict, and needs its own settlement or none.
-pub struct Settled {
-    /// The rung this speaks for, which is also the column the matrix draws it under.
-    pub isa: Isa,
-    pub kind: &'static dyn AnyKind,
-    /// The winner this keeps, by the name the kernel answers with.
-    pub kernel: &'static str,
-    /// One line, in the terms someone would need to disagree with it.
-    pub why: &'static str,
+/// A function a routine computes. One variant per function, whatever the datum types or the
+/// number of implementations behind it.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Func {
+    Sigmoid,
+    Tanh,
+    Silu,
+    Gelu,
+    Erf,
+    Ln,
+    Exp,
+    Hardswish,
+    LeakyRelu,
+    MulByScalar,
+    ReduceMax,
+    ReduceMin,
+    ReduceSum,
+    /// A sum returning its total in a type wider than its input: f16 summed into an f32 total,
+    /// left unrounded for the caller.
+    SumWide,
+    Softmax2,
+    RmsNorm,
+    Lut,
+    /// A binary operation with the scalar broadcast over the whole slice.
+    BinByScalar(crate::BinOp),
+    /// A binary operation between two slices of the same length.
+    BinUnicast(crate::BinOp),
+    /// Depthwise convolution over an axis the output is contiguous on.
+    DepthwiseW,
+    /// Depthwise convolution with the channel as the contiguous dim: `len` output positions of
+    /// a whole channel vector each.
+    DepthwiseC,
+    /// Depthwise convolution of a whole zero-padded plane, several output rows at a time.
+    DepthwiseRows,
+    /// Stride-2 3x3 depthwise convolution of a zero-padded plane.
+    DepthwiseS2,
+    /// Four output channels of a convolution over an axis the output is contiguous on, reading
+    /// each input point once for all four.
+    ConvW4,
+    /// Softmax over every row of a row-major buffer, in one call.
+    SoftmaxRows,
+    /// The attention of one head: products of queries by keys, softmax, weighted sum of the values.
+    Attention,
 }
 
 inventory::collect!(Settled);
 
-impl Settled {
-    /// Whether this speaks for `isa`: a machine of its architecture, offering what it names, and
-    /// resolving its kind to the kernel it pins.
-    pub fn covers(&self, isa: &IsaSet) -> bool {
-        Some(self.isa.arch()) == isa.arch()
-            && isa.has(self.isa)
-            && self.kind.best_for(isa).is_some_and(|c| c.name == self.kernel)
-    }
-}
+    pub const ALL: [Func; 40] = [
+        Func::Sigmoid,
+        Func::Tanh,
+        Func::Silu,
+        Func::Gelu,
+        Func::Erf,
+        Func::Ln,
+        Func::Exp,
+        Func::Hardswish,
+        Func::ReduceMax,
+        Func::ReduceMin,
+        Func::ReduceSum,
+        Func::Softmax2,
+        Func::RmsNorm,
+        Func::Lut,
+        Func::LeakyRelu,
+        Func::MulByScalar,
+        Func::BIN[0],
+        Func::BIN[1],
+        Func::BIN[2],
+        Func::BIN[3],
+        Func::BIN[4],
+        Func::BIN[5],
+        Func::BIN[6],
+        Func::BIN[7],
+        Func::BIN[8],
+        Func::BIN[9],
+        Func::BIN[10],
+        Func::BIN[11],
+        Func::BIN[12],
+        Func::BIN[13],
+        Func::BIN[14],
+        Func::BIN[15],
+        Func::DepthwiseW,
+        Func::DepthwiseC,
+        Func::ConvW4,
+        Func::SoftmaxRows,
+        Func::DepthwiseRows,
+        Func::DepthwiseS2,
+        Func::SumWide,
+        Func::Attention,
+    ];
 
-/// Every settlement this build compiled, whichever architecture it speaks for.
-pub fn settlements() -> impl Iterator<Item = &'static Settled> {
-    inventory::iter::<Settled>()
-}
-
-/// Why what `isa` runs for this kind is the answer we mean, when a settlement says so. `None`
-/// when nothing settles it, which is what leaves such a cell a gap.
-pub fn settled_for(kind: &'static dyn AnyKind, isa: &IsaSet) -> Option<&'static Settled> {
-    settlements().find(|s| std::ptr::addr_eq(s.kind, kind) && s.covers(isa))
-}
-
-/// What a machine's answer for one kind amounts to, which is what the matrix colours and what
-/// says whether a kernel is left to write.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum Standing {
-    /// Nothing this build declares serves the kind here.
-    Missing,
-    /// A kernel written for this machine's own rung of the ladder.
-    Dedicated,
-    /// Correct code that was not written for this machine: portable Rust, or an architecture
-    /// kernel from a rung below it.
-    Unspecialized,
-    /// Portable f16 code, whose every operation converts to f32 and back: the right answer at a
-    /// per-element cost no machine has to pay.
-    Emulated,
-    /// Whatever it runs, declared as the answer we mean. [`settled_for`] says why.
-    Settled,
-}
-
-/// What `isa` amounts to for this kind before any settlement speaks for it, which is the question
-/// a settlement answers.
-fn unsettled(kind: &'static dyn AnyKind, isa: &IsaSet) -> Standing {
-    kind.best_for(isa)
-        .map_or(Standing::Missing, |c| judge(c.arch, c.isa, c.round_trip, kind.dt(), isa))
-}
-
-/// What this machine's answer for the kind amounts to.
-pub fn standing(kind: &'static dyn AnyKind, isa: &IsaSet) -> Standing {
-    let answer = unsettled(kind, isa);
-    let settleable = matches!(answer, Standing::Unspecialized | Standing::Emulated);
-    if settleable && settled_for(kind, isa).is_some() { Standing::Settled } else { answer }
-}
-
-/// What every chunked round trip answers for on a machine with no f16 arithmetic: converting a
-/// chunk, computing it in f32 and converting it back is the technique, not a compromise.
-const NO_FP16_ARITHMETIC: &str = "no f16 arithmetic here: a chunk through an f32 kernel is it";
-
-/// Why this cell is closed, when it is: what a settlement declared, or the standing answer every
-/// f32 round trip carries on a machine that cannot compute in f16.
-pub fn settled_why(kind: &'static dyn AnyKind, isa: &IsaSet) -> Option<&'static str> {
-    if standing(kind, isa) != Standing::Settled {
-        return None;
-    }
-    Some(settled_for(kind, isa).map_or(NO_FP16_ARITHMETIC, |settled| settled.why))
-}
-
-/// Whether a kernel of `arch` needing `req` runs on a machine offering `isa`.
-fn runs_on(arch: Option<Arch>, req: IsaReq, isa: &IsaSet) -> bool {
-    arch.is_none_or(|a| Some(a) == isa.arch()) && req.satisfied_by(*isa)
-}
-
-/// What a kernel is worth on a machine that can run it: its ladder step, plus whatever a
-/// measurement said the step gets wrong.
-fn preference(req: IsaReq, boost: isize) -> isize {
-    req.level() as isize * LEVEL_BOOST + boost
-}
-
-/// What a machine's answer amounts to, settlements aside, given the kernel it runs.
-fn judge(
-    arch: Option<Arch>,
-    req: IsaReq,
-    round_trip: bool,
-    dt: DatumType,
-    isa: &IsaSet,
-) -> Standing {
-    // Portable f16 arithmetic goes through `f16`'s operators, which convert to f32 and back
-    // around every single one, whatever the machine underneath. A conversion-free portable f16
-    // kernel -- a table, or bit work -- would need saying so here.
-    if arch.is_none() && dt == DatumType::F16 {
-        Standing::Emulated
-    } else if round_trip && !isa.fp16_arithmetic() {
-        Standing::Settled
-    } else if arch.is_some() && req.level() == isa.level() {
-        Standing::Dedicated
-    } else {
-        Standing::Unspecialized
-    }
-}
-
-/// Where one implementation of a [`Kind`] runs and how it ranks against its siblings there.
-#[derive(Copy, Clone, Debug)]
-pub struct Candidate {
-    /// The kernel's own name.
-    pub name: &'static str,
-    /// Architecture the kernel is written for, `None` for generic Rust every target builds.
-    pub arch: Option<Arch>,
-    /// What the instruction set must offer for this kernel to run at all.
-    pub isa: IsaReq,
-    /// Where this kernel sits against its siblings, when the instruction set it needs does not
-    /// say it. Zero for the kernels whose ladder step already ranks them correctly; a measured
-    /// exception spells the steps it disagrees with, via [`crate::isa::peer_of`] or
-    /// [`crate::isa::NEVER_PREFERRED`].
-    pub boost: isize,
-    /// Whether it reaches an f16 answer by converting a chunk to f32, running an f32 kernel over
-    /// it and converting it back.
-    pub round_trip: bool,
-}
-
-impl Candidate {
-    /// Whether `isa` describes a machine this kernel runs on.
-    pub fn runnable_on(&self, isa: &IsaSet) -> bool {
-        runs_on(self.arch, self.isa, isa)
+    /// Where this function sits in [`Self::ALL`], which is what indexes the dispatch table.
+    fn slot(self) -> usize {
+        match self {
+            Func::Sigmoid => 0,
+            Func::Tanh => 1,
+            Func::Silu => 2,
+            Func::Gelu => 3,
+            Func::Erf => 4,
+            Func::Ln => 5,
+            Func::Exp => 6,
+            Func::Hardswish => 7,
+            Func::ReduceMax => 8,
+            Func::ReduceMin => 9,
+            Func::ReduceSum => 10,
+            Func::Softmax2 => 11,
+            Func::RmsNorm => 12,
+            Func::Lut => 13,
+            Func::LeakyRelu => 14,
+            Func::MulByScalar => 15,
+            Func::BinByScalar(op) => 16 + op as usize,
+            Func::BinUnicast(op) => 24 + op as usize,
+            Func::DepthwiseW => 32,
+            Func::DepthwiseC => 33,
+            Func::ConvW4 => 34,
+            Func::SoftmaxRows => 35,
+            Func::DepthwiseRows => 36,
+            Func::DepthwiseS2 => 37,
+            Func::SumWide => 38,
+            Func::Attention => 39,
+        }
     }
 
     /// [`best_for`]'s ordering: an architecture kernel over a generic one, then the most capable
@@ -235,7 +216,52 @@ where
 {
     /// The name the matrix and the logs use.
     pub fn name(&self) -> &'static str {
-        self.name
+        match self {
+            Func::Sigmoid => "sigmoid",
+            Func::Tanh => "tanh",
+            Func::Silu => "silu",
+            Func::Gelu => "gelu",
+            Func::Erf => "erf",
+            Func::Ln => "ln",
+            Func::Exp => "exp",
+            Func::Hardswish => "hardswish",
+            Func::LeakyRelu => "leaky_relu",
+            Func::MulByScalar => "mul_by_scalar",
+            Func::ReduceMax => "reduce_max",
+            Func::ReduceMin => "reduce_min",
+            Func::ReduceSum => "reduce_sum",
+            Func::SumWide => "sum_wide",
+            Func::Softmax2 => "softmax2",
+            Func::RmsNorm => "rms_norm",
+            Func::Lut => "lut",
+            Func::BinByScalar(op) => match op {
+                crate::BinOp::Min => "by_scalar_min",
+                crate::BinOp::Max => "by_scalar_max",
+                crate::BinOp::Add => "by_scalar_add",
+                crate::BinOp::Mul => "by_scalar_mul",
+                crate::BinOp::Sub => "by_scalar_sub",
+                crate::BinOp::SubF => "by_scalar_subf",
+                crate::BinOp::Div => "by_scalar_div",
+                crate::BinOp::DivF => "by_scalar_divf",
+            },
+            Func::BinUnicast(op) => match op {
+                crate::BinOp::Min => "unicast_min",
+                crate::BinOp::Max => "unicast_max",
+                crate::BinOp::Add => "unicast_add",
+                crate::BinOp::Mul => "unicast_mul",
+                crate::BinOp::Sub => "unicast_sub",
+                crate::BinOp::SubF => "unicast_subf",
+                crate::BinOp::Div => "unicast_div",
+                crate::BinOp::DivF => "unicast_divf",
+            },
+            Func::DepthwiseW => "depthwise_w",
+            Func::DepthwiseC => "depthwise_c",
+            Func::ConvW4 => "conv_w4",
+            Func::SoftmaxRows => "softmax_rows",
+            Func::Attention => "attention",
+            Func::DepthwiseRows => "depthwise_rows",
+            Func::DepthwiseS2 => "depthwise_s2",
+        }
     }
 
     pub fn dt(&self) -> DatumType {
@@ -1124,11 +1150,149 @@ pub type DepthwiseCF16 = unsafe fn(
     isize,
 );
 
-declare_routine! {
-    /// Depthwise convolution with the channel as the contiguous dim: `len` output positions of a
-    /// whole channel vector each. Optional: its caller keeps a generic loop.
-    pub DEPTHWISE_C_F32: F32, "depthwise_c", family "depthwise", DepthwiseCF32,
-        optional
+/// [`DepthwiseRows`] on f32 data: a 3x3 or 5x5 stride-1 depthwise convolution of a
+/// zero-padded plane, `rows` output rows of `width` points, returning `false` having
+/// written nothing for any other kernel size or a narrower width.
+///
+/// # Safety
+/// As [`DepthwiseRows`].
+pub type DepthwiseRowsF32 =
+    unsafe fn(*const f32, *mut f32, &[f32], usize, usize, f32, usize, usize, isize, isize) -> bool;
+
+/// [`DepthwiseRowsF32`] on f16 data, accumulating in f16.
+///
+/// # Safety
+/// As [`DepthwiseRowsF32`].
+pub type DepthwiseRowsF16 =
+    unsafe fn(*const f16, *mut f16, &[f16], usize, usize, f16, usize, usize, isize, isize) -> bool;
+
+/// A 3x3 stride-2 depthwise convolution of a zero-padded f16 plane, `rows` output rows
+/// of `width` points at stride 2 in an input `in_stride` apart, returning `false` having
+/// written nothing for a width under 32 or any other tap count than nine.
+///
+/// # Safety
+/// The input must hold `2 * rows + 1` rows at the input stride, each readable for
+/// `2 * width + 1` points, the taps nine values, and the output `rows * width` points
+/// not overlapping the input.
+pub type DepthwiseS2F16 = unsafe fn(*const f16, *mut f16, &[f16], f16, usize, usize, isize) -> bool;
+
+/// Softmax in place over each `row_len` row of a row-major buffer, `row_len` a non-zero
+/// multiple of 4: per row, the row max, `exp(x - max)` summed, then a multiply by `1 / sum`,
+/// with the same arithmetic and summation order as the per-row [`Func::ReduceMax`],
+/// [`Func::Softmax2`] and [`Func::MulByScalar`] kernels of the same host.
+pub type SoftmaxRowsF32 = unsafe fn(&mut [f32], usize);
+
+/// What [`crate::frame::attention::attend`] runs.
+///
+/// # Safety
+/// Keys and values must hold `len` rows of `dim`, and `out` as many whole rows as `queries`.
+pub type AttentionF32 = unsafe fn(&Head, &[f32], &Sight, &mut [f32]);
+
+/// Four convolution output runs of `len` contiguous points, channel `o` written from
+/// `output.offset(o * oc_stride)`. Point `i` of channel `o` is `bias[o]` plus every
+/// `taps[o * offsets.len() + t] * input[offsets[t] + i * in_stride]`, so `taps` holds the four
+/// channels' taps one after another, each in the order of `offsets`.
+///
+/// # Safety
+/// `input.offset(offsets[t] + i * in_stride)` must be readable for every tap and every `i` below
+/// `len`, `taps` must be four times as long as `offsets`, and `len` points writable from
+/// `output.offset(o * oc_stride)` for every `o` below four.
+pub type ConvW4F32 =
+    unsafe fn(*const f32, *mut f32, &[f32], &[isize], &[f32; 4], usize, isize, isize);
+
+/// Builds the kernel behind a descriptor. The arm is what says which datum type the descriptor
+/// is for, so nothing repeats it as a field.
+#[allow(clippy::type_complexity)]
+pub enum RoutineFactory {
+    F32(unsafe fn() -> Box<dyn ElementWise<f32>>),
+    F16(unsafe fn() -> Box<dyn ElementWise<f16>>),
+    /// A kernel taking one scalar of its own datum type, applied to every element.
+    F32Param(unsafe fn() -> Box<dyn ElementWise<f32, f32>>),
+    F16Param(unsafe fn() -> Box<dyn ElementWise<f16, f16>>),
+    /// A kernel folding a slice to one value.
+    F32Reduce(unsafe fn() -> Box<dyn Reduce<f32>>),
+    F16Reduce(unsafe fn() -> Box<dyn Reduce<f16>>),
+    /// A kernel rewriting a slice and folding it in the same pass.
+    F32MapReduce(unsafe fn() -> Box<dyn MapReduce<f32, f32>>),
+    /// A kernel that is a plain function rather than a boxed object, so its name is a field:
+    /// there is no object to ask for one.
+    RmsNormF32 {
+        name: &'static str,
+        run: unsafe fn(&mut [f32], f32),
+    },
+    /// An f16 sum returning its f32 total unrounded.
+    F16SumF32 {
+        name: &'static str,
+        run: SumF16F32,
+    },
+    /// A kernel built around a table, which the caller owns and hands over per op.
+    LutU8 {
+        name: fn() -> &'static str,
+        make: fn(&[u8; 256]) -> Box<dyn Lut>,
+    },
+    /// A binary kernel, over two tensor views. Type-erased like the views themselves, so the
+    /// datum type is the arm and the name a field.
+    BinF32 {
+        name: fn() -> &'static str,
+        make: unsafe fn() -> Box<crate::BinFn>,
+    },
+    BinF16 {
+        name: fn() -> &'static str,
+        make: unsafe fn() -> Box<crate::BinFn>,
+    },
+    BinBF16 {
+        name: fn() -> &'static str,
+        make: unsafe fn() -> Box<crate::BinFn>,
+    },
+    /// A depthwise inner-loop kernel, a plain function rather than a boxed object, so its name
+    /// is a field.
+    DepthwiseWF32 {
+        name: &'static str,
+        run: DepthwiseWF32,
+    },
+    /// A channel-inner depthwise kernel, a plain function like the W-inner one.
+    DepthwiseCF32 {
+        name: &'static str,
+        run: DepthwiseCF32,
+    },
+    /// A four-channel convolution inner-loop kernel, a plain function like the depthwise one.
+    DepthwiseWF16 {
+        name: &'static str,
+        run: DepthwiseWF16,
+    },
+    DepthwiseCF16 {
+        name: &'static str,
+        run: DepthwiseCF16,
+    },
+    /// A multi-row depthwise kernel over a zero-padded plane, a plain function like the W one.
+    DepthwiseRowsF32 {
+        name: &'static str,
+        run: DepthwiseRowsF32,
+    },
+    DepthwiseRowsF16 {
+        name: &'static str,
+        run: DepthwiseRowsF16,
+    },
+    /// A stride-2 3x3 depthwise kernel over a zero-padded plane, a plain function like the
+    /// W one.
+    DepthwiseS2F16 {
+        name: &'static str,
+        run: DepthwiseS2F16,
+    },
+    ConvW4F32 {
+        name: &'static str,
+        run: ConvW4F32,
+    },
+    /// A whole-buffer row softmax, a plain function like the depthwise one.
+    SoftmaxRowsF32 {
+        name: &'static str,
+        run: SoftmaxRowsF32,
+    },
+    /// The attention of one head, a plain function as well.
+    AttentionF32 {
+        name: &'static str,
+        run: AttentionF32,
+    },
 }
 
 declare_routine! {
@@ -1136,6 +1300,276 @@ declare_routine! {
     pub DEPTHWISE_C_F16: F16, "depthwise_c", family "depthwise", DepthwiseCF16,
         optional
 }
+
+inventory::collect!(Routine);
+
+impl Routine {
+    pub fn dt(&self) -> DatumType {
+        match self.factory {
+            RoutineFactory::F32(_)
+            | RoutineFactory::F32Param(_)
+            | RoutineFactory::F32Reduce(_)
+            | RoutineFactory::F32MapReduce(_)
+            | RoutineFactory::RmsNormF32 { .. }
+            | RoutineFactory::DepthwiseWF32 { .. }
+            | RoutineFactory::DepthwiseCF32 { .. }
+            | RoutineFactory::DepthwiseRowsF32 { .. }
+            | RoutineFactory::ConvW4F32 { .. }
+            | RoutineFactory::SoftmaxRowsF32 { .. }
+            | RoutineFactory::AttentionF32 { .. } => DatumType::F32,
+            RoutineFactory::F16(_)
+            | RoutineFactory::F16Param(_)
+            | RoutineFactory::F16Reduce(_)
+            | RoutineFactory::F16SumF32 { .. }
+            | RoutineFactory::DepthwiseWF16 { .. }
+            | RoutineFactory::DepthwiseCF16 { .. }
+            | RoutineFactory::DepthwiseRowsF16 { .. }
+            | RoutineFactory::DepthwiseS2F16 { .. } => DatumType::F16,
+            RoutineFactory::LutU8 { .. } => DatumType::U8,
+            RoutineFactory::BinF32 { .. } => DatumType::F32,
+            RoutineFactory::BinF16 { .. } => DatumType::F16,
+            RoutineFactory::BinBF16 { .. } => DatumType::BF16,
+        }
+    }
+
+    /// The kernel's own name. Read from the built object rather than declared, so it cannot
+    /// disagree with the kernel it names. Building is metadata-only work and safe anywhere;
+    /// running what it builds is not.
+    pub fn name(&self) -> &'static str {
+        // SAFETY: the runners built here are dropped once named, never run.
+        match self.factory {
+            RoutineFactory::F32(f) => unsafe { f() }.name(),
+            RoutineFactory::F16(f) => unsafe { f() }.name(),
+            RoutineFactory::F32Param(f) => unsafe { f() }.name(),
+            RoutineFactory::F16Param(f) => unsafe { f() }.name(),
+            RoutineFactory::F32Reduce(f) => unsafe { f() }.name(),
+            RoutineFactory::F16Reduce(f) => unsafe { f() }.name(),
+            RoutineFactory::F32MapReduce(f) => unsafe { f() }.name(),
+            RoutineFactory::RmsNormF32 { name, .. } => name,
+            RoutineFactory::F16SumF32 { name, .. } => name,
+            RoutineFactory::DepthwiseWF32 { name, .. } => name,
+            RoutineFactory::DepthwiseCF32 { name, .. } => name,
+            RoutineFactory::DepthwiseWF16 { name, .. } => name,
+            RoutineFactory::DepthwiseCF16 { name, .. } => name,
+            RoutineFactory::DepthwiseRowsF32 { name, .. } => name,
+            RoutineFactory::DepthwiseRowsF16 { name, .. } => name,
+            RoutineFactory::DepthwiseS2F16 { name, .. } => name,
+            RoutineFactory::ConvW4F32 { name, .. } => name,
+            RoutineFactory::SoftmaxRowsF32 { name, .. } => name,
+            RoutineFactory::AttentionF32 { name, .. } => name,
+            RoutineFactory::LutU8 { name, .. } => name(),
+            RoutineFactory::BinF32 { name, .. }
+            | RoutineFactory::BinF16 { name, .. }
+            | RoutineFactory::BinBF16 { name, .. } => name(),
+        }
+    }
+
+    /// Whether `isa` describes a machine this kernel runs on: its architecture, and every
+    /// feature it needs.
+    pub fn runnable_on(&self, isa: &IsaSet) -> bool {
+        self.arch.is_none_or(|a| Some(a) == isa.arch()) && self.isa.satisfied_by(*isa)
+    }
+
+    /// What this kernel is worth on a machine that can run it: its ladder step, plus whatever
+    /// a measurement said the step gets wrong. An arch kernel always outranks a generic one,
+    /// which is a different question and is compared before this.
+    fn preference(&self) -> isize {
+        self.isa.level() as isize * LEVEL_BOOST + self.boost
+    }
+}
+
+/// Every routine this build compiled, whichever architecture it speaks for.
+pub fn declared() -> impl Iterator<Item = &'static Routine> {
+    inventory::iter::<Routine>()
+}
+
+/// The kernel `isa` would run for this function and datum type: an architecture kernel over a
+/// generic one, then the most capable instruction set, then the name, which only settles ties
+/// `inventory`'s link order would otherwise settle differently between builds. `None` when
+/// nothing is declared for the pair at all.
+pub fn best_for(func: Func, dt: DatumType, isa: &IsaSet) -> Option<&'static Routine> {
+    declared()
+        .filter(|r| r.func == func && r.dt() == dt && r.runnable_on(isa))
+        .max_by_key(|r| (r.arch.is_some(), r.preference(), r.name()))
+}
+
+/// A cell of the matrix closed on purpose: on machines offering `isa`, this pair runs the kernel
+/// named here, and a kernel written for that instruction set would not be an improvement.
+///
+/// Declared beside the kernels of the tree it speaks for, so a build carries it exactly when it
+/// carries them, and it pins its winner by name: a machine that resolves the pair to something
+/// else is a different verdict, and needs its own settlement or none.
+pub struct Settled {
+    /// The rung this speaks for, which is also the column the matrix draws it under.
+    pub isa: Isa,
+    pub func: Func,
+    pub dt: DatumType,
+    /// The winner this keeps, by the name the kernel answers with.
+    pub kernel: &'static str,
+    /// One line, in the terms someone would need to disagree with it.
+    pub why: &'static str,
+}
+
+inventory::collect!(Settled);
+
+impl Settled {
+    /// Whether this speaks for `isa`: a machine of its architecture, offering what it names, and
+    /// resolving its pair to the kernel it pins.
+    pub fn covers(&self, isa: &IsaSet) -> bool {
+        Some(self.isa.arch()) == isa.arch()
+            && isa.has(self.isa)
+            && best_for(self.func, self.dt, isa).is_some_and(|r| r.name() == self.kernel)
+    }
+}
+
+/// Every settlement this build compiled, whichever architecture it speaks for.
+pub fn settlements() -> impl Iterator<Item = &'static Settled> {
+    inventory::iter::<Settled>()
+}
+
+/// Why what `isa` runs for this pair is the answer we mean, when a settlement says so. `None`
+/// when nothing settles it, which is what leaves such a cell a gap.
+pub fn settled_for(func: Func, dt: DatumType, isa: &IsaSet) -> Option<&'static Settled> {
+    settlements().find(|s| s.func == func && s.dt == dt && s.covers(isa))
+}
+
+/// What a machine's answer for one pair amounts to, which is what the matrix colours and what
+/// says whether a kernel is left to write.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// Nothing this build declares serves the pair here.
+    Missing,
+    /// A kernel written for this machine's own rung of the ladder.
+    Dedicated,
+    /// Correct code that was not written for this machine: portable Rust, or an architecture
+    /// kernel from a rung below it.
+    Unspecialized,
+    /// Portable f16 code, whose every operation converts to f32 and back: the right answer at a
+    /// per-element cost no machine has to pay.
+    Emulated,
+    /// Whatever it runs, declared as the answer we mean. [`settled_for`] says why.
+    Settled,
+}
+
+/// What `isa` amounts to for this pair before any settlement speaks for it, which is the question
+/// a settlement answers.
+fn unsettled(func: Func, dt: DatumType, isa: &IsaSet) -> Standing {
+    let Some(routine) = best_for(func, dt, isa) else { return Standing::Missing };
+    // Portable f16 arithmetic goes through `f16`'s operators, which convert to f32 and back
+    // around every single one, whatever the machine underneath. A conversion-free portable f16
+    // kernel -- a table, or bit work -- would need saying so here.
+    if routine.arch.is_none() && dt == DatumType::F16 {
+        Standing::Emulated
+    } else if routine.round_trip && !isa.fp16_arithmetic() {
+        Standing::Settled
+    } else if routine.arch.is_some() && routine.isa.level() == isa.level() {
+        Standing::Dedicated
+    } else {
+        Standing::Unspecialized
+    }
+}
+
+/// What this machine's answer for the pair amounts to.
+pub fn standing(func: Func, dt: DatumType, isa: &IsaSet) -> Standing {
+    let answer = unsettled(func, dt, isa);
+    let settleable = matches!(answer, Standing::Unspecialized | Standing::Emulated);
+    if settleable && settled_for(func, dt, isa).is_some() { Standing::Settled } else { answer }
+}
+
+/// What every chunked round trip answers for on a machine with no f16 arithmetic: converting a
+/// chunk, computing it in f32 and converting it back is the technique, not a compromise.
+const NO_FP16_ARITHMETIC: &str = "no f16 arithmetic here: a chunk through an f32 kernel is it";
+
+/// Why this cell is closed, when it is: what a settlement declared, or the standing answer every
+/// f32 round trip carries on a machine that cannot compute in f16.
+pub fn settled_why(func: Func, dt: DatumType, isa: &IsaSet) -> Option<&'static str> {
+    if standing(func, dt, isa) != Standing::Settled {
+        return None;
+    }
+    Some(settled_for(func, dt, isa).map_or(NO_FP16_ARITHMETIC, |settled| settled.why))
+}
+
+/// The kernel this host runs for a function and datum type, resolved once. Dispatch happens per
+/// eval, so the scan over every declared routine runs at first use and the answers are kept in a
+/// flat table nothing has to hash.
+fn native_best(func: Func, dt: DatumType) -> Option<&'static Routine> {
+    const DTS: [DatumType; 4] = [DatumType::F32, DatumType::F16, DatumType::U8, DatumType::BF16];
+    const SLOTS: usize = Func::ALL.len() * DTS.len();
+    static NATIVE: std::sync::OnceLock<[Option<&'static Routine>; SLOTS]> =
+        std::sync::OnceLock::new();
+    let dt_slot = DTS.iter().position(|d| *d == dt)?;
+    NATIVE.get_or_init(|| {
+        let isa = crate::isa::native();
+        let mut table = [None; SLOTS];
+        for func in Func::ALL {
+            for (dt_slot, dt) in DTS.iter().enumerate() {
+                table[func.slot() * DTS.len() + dt_slot] = best_for(func, *dt, &isa);
+            }
+        }
+        table
+    })[func.slot() * DTS.len() + dt_slot]
+}
+
+/// The fused row-wise RmsNorm this host runs: the row and the epsilon, in place.
+pub fn rms_norm_f32() -> TractResult<impl Fn(&mut [f32], f32) + Copy + Send + Sync> {
+    match Func::RmsNorm.best_here(DatumType::F32)?.factory {
+        // SAFETY: `best_here` only picks kernels whose instruction set this host offers.
+        RoutineFactory::RmsNormF32 { run, .. } => {
+            Ok(move |row: &mut [f32], eps| unsafe { run(row, eps) })
+        }
+        _ => bail!("rms_norm is not a plain function"),
+    }
+}
+
+/// An f16 sum into an f32 total, returned unrounded.
+pub type SumF16F32 = fn(&[f16]) -> f32;
+
+/// The f16 sum this host runs into an f32 total, returned unrounded.
+pub fn sum_f16_f32() -> TractResult<SumF16F32> {
+    match Func::SumWide.best_here(DatumType::F16)?.factory {
+        RoutineFactory::F16SumF32 { run, .. } => Ok(run),
+        _ => bail!("sum_wide for F16 is not a plain function"),
+    }
+}
+
+/// The depthwise inner-loop kernel this host runs, `None` where none is written. Optional rather
+/// than fallible, like [`Func::bin`]: its caller keeps the scalar loop it needs anyway for the
+/// zones no kernel covers, so a machine without one is an ordinary answer.
+pub fn depthwise_w_f32() -> Option<DepthwiseWF32> {
+    match native_best(Func::DepthwiseW, DatumType::F32)?.factory {
+        RoutineFactory::DepthwiseWF32 { run, .. } => Some(run),
+        _ => None,
+    }
+}
+
+/// The channel-inner depthwise kernel this host runs, `None` where none is written. Optional
+/// like [`depthwise_w_f32`]: its caller keeps a generic loop for the machines without one.
+pub fn depthwise_c_f32() -> Option<DepthwiseCF32> {
+    match native_best(Func::DepthwiseC, DatumType::F32)?.factory {
+        RoutineFactory::DepthwiseCF32 { run, .. } => Some(run),
+        _ => None,
+    }
+}
+
+/// The f16 [`depthwise_w_f32`], `None` where none is written.
+pub fn depthwise_w_f16() -> Option<DepthwiseWF16> {
+    match native_best(Func::DepthwiseW, DatumType::F16)?.factory {
+        RoutineFactory::DepthwiseWF16 { run, .. } => Some(run),
+        _ => None,
+    }
+}
+
+/// The f16 [`depthwise_c_f32`], `None` where none is written.
+pub fn depthwise_c_f16() -> Option<DepthwiseCF16> {
+    match native_best(Func::DepthwiseC, DatumType::F16)?.factory {
+        RoutineFactory::DepthwiseCF16 { run, .. } => Some(run),
+        _ => None,
+    }
+}
+
+/// [`DepthwiseWF32`] over any element type: the depthwise kernel for `T`, `None` where none is
+/// written for it.
+pub type DepthwiseW<T> = unsafe fn(*const T, *mut T, &[T], &[isize], T, usize, isize);
 
 /// [`DepthwiseCF32`] over any element type.
 pub type DepthwiseC<T> = unsafe fn(
@@ -1453,13 +1887,20 @@ pub fn add_run<T: Datum>(output_stride: isize, input_stride: isize) -> Option<Ad
     }
 }
 
-/// The least and the greatest of zero and the values, NaN aside. Zero is never negative.
-pub type RangeWithZeroF32 = fn(&[f32]) -> (f32, f32);
+/// The attention kernel this host runs. There is always one, the generic one at least.
+pub fn attention_f32() -> AttentionF32 {
+    match native_best(Func::Attention, DatumType::F32).map(|r| &r.factory) {
+        Some(RoutineFactory::AttentionF32 { run, .. }) => *run,
+        _ => unreachable!("the generic attention is always declared"),
+    }
+}
 
-declare_routine! {
-    /// The range of the values of a slice and zero.
-    pub RANGE_WITH_ZERO_F32: F32, "range_with_zero", family "quantization", RangeWithZeroF32,
-        generic("generic_range_with_zero_f32", crate::generic::quantize::range_with_zero_f32)
+/// The look-up table kernel this host runs, over the table the caller owns.
+pub fn lut_u8(table: &[u8; 256]) -> TractResult<Box<dyn Lut>> {
+    match Func::Lut.best_here(DatumType::U8)?.factory {
+        RoutineFactory::LutU8 { make, .. } => Ok(make(table)),
+        _ => bail!("lut is not a table kernel"),
+    }
 }
 
 /// `quantize(xs, ys, scale, zero_point)` writes `y = round(x / scale) + zero_point` for each value,
@@ -1505,8 +1946,132 @@ macro_rules! submit_routine {
         submit_routine!(@kind Some($crate::isa::Arch::Wasm32Simd128),
             all(target_arch = "wasm32", target_feature = "simd128"); $kind, $name, $($rest)*);
     };
-    (generic; $kind:ident, $name:expr, $run:expr $(, $($rest:tt)*)?) => {
-        #[cfg(test)]
+    (@ $arch:expr; DepthwiseRowsF32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::DepthwiseRowsF32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; DepthwiseRowsF16, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::DepthwiseRowsF16 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; DepthwiseS2F16, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::DepthwiseS2F16 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; ConvW4F32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::ConvW4F32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; SoftmaxRowsF32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::SoftmaxRowsF32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; AttentionF32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::AttentionF32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; BinF32, BinByScalar($op:ident), $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, BinByScalar($crate::BinOp::$op),
+            $crate::routines::RoutineFactory::BinF32 {
+                name: <$ker as $crate::element_wise::ElementWiseKer<f32, f32>>::name,
+                make: <$ker as $crate::by_scalar::ByScalarKer<f32>>::bin,
+            }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; BinF16, BinByScalar($op:ident), $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, BinByScalar($crate::BinOp::$op),
+            $crate::routines::RoutineFactory::BinF16 {
+                name: <$ker as $crate::element_wise::ElementWiseKer<$crate::f16, $crate::f16>>::name,
+                make: <$ker as $crate::by_scalar::ByScalarKer<$crate::f16>>::bin,
+            }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; BinBF16, BinByScalar($op:ident), $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, BinByScalar($crate::BinOp::$op),
+            $crate::routines::RoutineFactory::BinBF16 {
+                name: <$ker as $crate::element_wise::ElementWiseKer<$crate::bf16, $crate::bf16>>::name,
+                make: <$ker as $crate::by_scalar::ByScalarKer<$crate::bf16>>::bin,
+            }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; BinF32, BinUnicast($op:ident), $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, BinUnicast($crate::BinOp::$op),
+            $crate::routines::RoutineFactory::BinF32 {
+                name: <$ker as $crate::unicast::UnicastKer<f32>>::name,
+                make: <$ker as $crate::unicast::UnicastKer<f32>>::bin,
+            }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; BinF16, BinUnicast($op:ident), $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, BinUnicast($crate::BinOp::$op),
+            $crate::routines::RoutineFactory::BinF16 {
+                name: <$ker as $crate::unicast::UnicastKer<$crate::f16>>::name,
+                make: <$ker as $crate::unicast::UnicastKer<$crate::f16>>::bin,
+            }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; BinBF16, BinUnicast($op:ident), $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, BinUnicast($crate::BinOp::$op),
+            $crate::routines::RoutineFactory::BinBF16 {
+                name: <$ker as $crate::unicast::UnicastKer<$crate::bf16>>::name,
+                make: <$ker as $crate::unicast::UnicastKer<$crate::bf16>>::bin,
+            }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; LutU8, $func:ident, $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::LutU8 {
+                name: <$ker as $crate::lut::LutKer>::name,
+                make: |table| $crate::routines::lut_of::<$ker>(table),
+            }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; F32Reduce, $func:ident, $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::F32Reduce($crate::routines::reduce_of::<$ker, _>)
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; F16Reduce, $func:ident, $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::F16Reduce($crate::routines::reduce_of::<$ker, _>)
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; F32MapReduce, $func:ident, $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::F32MapReduce($crate::routines::map_reduce_of::<$ker, _>)
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; $factory:ident, $func:ident, $ker:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))? $(, round_trip($round_trip:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::$factory($crate::routines::factory_of::<$ker, _, _>)
+            $(, isa($($isa),+))? $(, boost($boost))? $(, round_trip($round_trip))?);
+    };
+
+    (@@ $arch:expr, $func:ident $(($($payload:tt)*))?, $factory:expr
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))? $(, round_trip($round_trip:expr))?) => {
         inventory::submit! {
             $crate::routines::GenericClaim {
                 kind: &$crate::routines::$kind,
@@ -1746,9 +2311,38 @@ mod tests {
     /// declaration building another kernel would compute something else wherever the generic
     /// wins.
     #[test]
-    fn every_generic_kernel_is_its_kinds() {
-        for claim in inventory::iter::<GenericClaim>() {
-            if let Some(built) = (claim.built_name)() {
+    fn what_this_machine_declares_it_can_build() {
+        let isa = crate::isa::native();
+        for func in Func::ALL {
+            for dt in [DatumType::F32, DatumType::F16, DatumType::U8, DatumType::BF16] {
+                let Some(routine) = best_for(func, dt, &isa) else { continue };
+                let built = match routine.factory {
+                    RoutineFactory::F32(_) => func.ew_f32().map(|k| k.name()),
+                    RoutineFactory::F16(_) => func.ew_f16().map(|k| k.name()),
+                    RoutineFactory::F32Param(_) => func.ew_f32_param().map(|k| k.name()),
+                    RoutineFactory::F16Param(_) => func.ew_f16_param().map(|k| k.name()),
+                    RoutineFactory::F32Reduce(_) => func.reduce_f32().map(|k| k.name()),
+                    RoutineFactory::F16Reduce(_) => func.reduce_f16().map(|k| k.name()),
+                    RoutineFactory::F32MapReduce(_) => func.map_reduce_f32().map(|k| k.name()),
+                    RoutineFactory::F16SumF32 { .. } => sum_f16_f32().map(|_| routine.name()),
+                    RoutineFactory::RmsNormF32 { name, .. }
+                    | RoutineFactory::DepthwiseWF32 { name, .. }
+                    | RoutineFactory::DepthwiseCF32 { name, .. }
+                    | RoutineFactory::DepthwiseWF16 { name, .. }
+                    | RoutineFactory::DepthwiseCF16 { name, .. }
+                    | RoutineFactory::DepthwiseRowsF32 { name, .. }
+                    | RoutineFactory::DepthwiseRowsF16 { name, .. }
+                    | RoutineFactory::DepthwiseS2F16 { name, .. }
+                    | RoutineFactory::ConvW4F32 { name, .. }
+                    | RoutineFactory::SoftmaxRowsF32 { name, .. }
+                    | RoutineFactory::AttentionF32 { name, .. } => Ok(name),
+                    RoutineFactory::LutU8 { name, .. } => lut_u8(&[0u8; 256]).map(|_| name()),
+                    RoutineFactory::BinF32 { name, .. }
+                    | RoutineFactory::BinF16 { name, .. }
+                    | RoutineFactory::BinBF16 { name, .. } => {
+                        func.bin(dt).map(|_| name()).ok_or_else(|| format_err!("no bin kernel"))
+                    }
+                };
                 assert_eq!(
                     built,
                     claim.name,

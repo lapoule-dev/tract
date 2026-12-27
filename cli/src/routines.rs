@@ -39,26 +39,35 @@ const HOLLOW: &str = "◯";
 /// Width of the function-and-datum-type label opening a row.
 const ROW: usize = 20;
 
-/// The kernel families, in the order the matrix groups its rows.
-const FAMILIES: [&str; 11] = [
-    "element-wise",
-    "element-wise, scalar parameter",
-    "reduction",
-    "map-reduction",
-    "fused row-wise",
-    "look-up table",
-    "binary",
-    "depthwise",
-    "convolution",
-    "pooling",
-    "data movement",
-];
-
-/// One row of the matrix: a kind, which is one function at one datum type.
-type Row = &'static dyn AnyKind;
-
-fn label(row: Row) -> String {
-    format!("{}/{:?}", row.name(), row.dt())
+/// The shape of kernel a descriptor is, which is what its factory arm already says. Rows are
+/// grouped by it so a reader compares like with like.
+fn family(factory: &RoutineFactory) -> (u8, &'static str) {
+    match factory {
+        RoutineFactory::F32(_) | RoutineFactory::F16(_) => (0, "element-wise"),
+        RoutineFactory::F32Param(_) | RoutineFactory::F16Param(_) => {
+            (1, "element-wise, scalar parameter")
+        }
+        RoutineFactory::F32Reduce(_)
+        | RoutineFactory::F16Reduce(_)
+        | RoutineFactory::F16SumF32 { .. } => (2, "reduction"),
+        RoutineFactory::F32MapReduce(_) => (3, "map-reduction"),
+        RoutineFactory::RmsNormF32 { .. } | RoutineFactory::SoftmaxRowsF32 { .. } => {
+            (4, "fused row-wise")
+        }
+        RoutineFactory::LutU8 { .. } => (5, "look-up table"),
+        RoutineFactory::BinF32 { .. }
+        | RoutineFactory::BinF16 { .. }
+        | RoutineFactory::BinBF16 { .. } => (6, "binary"),
+        RoutineFactory::DepthwiseWF32 { .. }
+        | RoutineFactory::DepthwiseCF32 { .. }
+        | RoutineFactory::DepthwiseWF16 { .. }
+        | RoutineFactory::DepthwiseCF16 { .. }
+        | RoutineFactory::DepthwiseRowsF32 { .. }
+        | RoutineFactory::DepthwiseRowsF16 { .. }
+        | RoutineFactory::DepthwiseS2F16 { .. } => (7, "depthwise"),
+        RoutineFactory::ConvW4F32 { .. } => (8, "convolution"),
+        RoutineFactory::AttentionF32 { .. } => (9, "attention"),
+    }
 }
 
 /// The architecture a column belongs to, short enough for a column: what the tree is named after,

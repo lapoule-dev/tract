@@ -118,6 +118,7 @@ pub mod conv_w4;
 pub mod depthwise;
 pub mod erf;
 pub mod exp;
+mod flash_attention;
 #[cfg(tract_avx512vnni)]
 pub mod fma_width;
 pub mod ln;
