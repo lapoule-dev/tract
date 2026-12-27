@@ -37,6 +37,7 @@ pub fn register(registry: &mut Registry) {
     ops::sdpa::register(registry);
     ops::dyn_kv_cache::register(registry);
     ops::window_kv_cache::register(registry);
+    ops::window_sdpa::register(registry);
     ops::kv_quant::register(registry);
     ops::moe_ffn::register(registry);
     ops::quant_dyn_kv_cache::register(registry);

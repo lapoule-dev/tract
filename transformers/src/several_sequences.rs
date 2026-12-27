@@ -16,9 +16,10 @@ use tract_nnef::tract_core::transform::ModelTransform;
 
 use crate::ops::dyn_kv_cache::DynKeyValueCache;
 use crate::ops::sdpa::Sdpa;
+use crate::ops::window_sdpa::WindowSdpa;
 
-/// Turns attentions given a causal mask into attentions that are causal by themselves: they have no
-/// mask to build, nor to read.
+/// Turns attentions given a causal mask, that of a window or not, into attentions that are causal by
+/// themselves: they have no mask to build, nor to read.
 #[derive(Debug, Default)]
 pub struct CausalSdpaTransform;
 
@@ -28,7 +29,7 @@ pub struct CausalSdpaTransform;
 pub struct SeveralSequencesTransform;
 
 /// The lengths to compare on, new positions then past ones. Up to a past longer than the window of
-/// models which only look back so far: their mask is not a causal one.
+/// models which only look back so far.
 fn lengths() -> impl Iterator<Item = (usize, usize)> {
     [(1usize, 0usize), (2, 0), (7, 0), (1, 1), (5, 3)]
         .into_iter()
@@ -81,13 +82,17 @@ fn always(
     Ok(true)
 }
 
-fn is_causal(mask: &Tensor, new: usize, past: usize) -> TractResult<bool> {
+/// Whether a mask shows each token its own position and those before, `window` of them at most.
+fn shows(mask: &Tensor, new: usize, past: usize, window: usize) -> TractResult<bool> {
     if mask.len() != new * (new + past) {
         return Ok(false);
     }
     let rows = |sees: &dyn Fn(usize, bool) -> bool| {
-        (0..new)
-            .all(|row| (0..new + past).all(|key| sees(row * (new + past) + key, key <= past + row)))
+        (0..new).all(|row| {
+            let at = past + row;
+            let seen = |key: usize| key <= at && at - key < window;
+            (0..new + past).all(|key| sees(row * (new + past) + key, seen(key)))
+        })
     };
     if mask.datum_type() == bool::datum_type() {
         let mask = mask.try_as_plain_ram()?.as_slice::<bool>()?;
@@ -100,6 +105,27 @@ fn is_causal(mask: &Tensor, new: usize, past: usize) -> TractResult<bool> {
     let mask = mask.try_as_plain_ram()?.as_slice::<f32>()?;
     // The smallest f16 is how a model in f16 hides a position.
     Ok(rows(&|ix, seen| if seen { mask[ix] == 0. } else { mask[ix] <= f16::MIN.to_f32() }))
+}
+
+/// How many positions a mask shows to a token that comes after more than any window, if it is that
+/// of an attention that looks back: `usize::MAX` if it shows them all.
+fn window(model: &TypedModel, mask: OutletId, symbols: [&Symbol; 2]) -> TractResult<Option<usize>> {
+    let (new, past) = lengths().last().unwrap();
+    let mut values = SymbolValues::default();
+    for (symbol, value) in symbols.into_iter().zip([new, past]) {
+        values = values.with(symbol, value as i64);
+    }
+    let Some(longest) = value(model, mask, &values, &mut HashMap::new())? else { return Ok(None) };
+    if longest.len() != new * (new + past) {
+        return Ok(None);
+    }
+    let row = longest.cast_to::<f32>()?;
+    let row = &row.try_as_plain_ram()?.as_slice::<f32>()?[..new + past];
+    let shown = if longest.datum_type() == bool::datum_type() { 1. } else { 0. };
+    let count = row.iter().filter(|x| **x == shown).count();
+    let window = if count == past + 1 { usize::MAX } else { count };
+    let same = window > 0 && always(model, mask, symbols, |m, s, p| shows(m, s, p, window))?;
+    Ok(same.then_some(window))
 }
 
 /// The symbols of the new positions and of the past ones.
@@ -118,7 +144,7 @@ impl ModelTransform for CausalSdpaTransform {
 
     fn transform(&self, model: &mut TypedModel) -> TractResult<()> {
         // Layers share their mask.
-        let mut causal: HashMap<OutletId, bool> = HashMap::new();
+        let mut windows: HashMap<OutletId, Option<usize>> = HashMap::new();
         let mut patches = vec![];
         for node in model.nodes() {
             let (Some(op), 4) = (node.op_as::<Sdpa>(), node.inputs.len()) else { continue };
@@ -127,19 +153,24 @@ impl ModelTransform for CausalSdpaTransform {
             };
             let Some([new, past]) = cache_symbols(cache) else { continue };
             let mask = node.inputs[3];
-            let causal = match causal.get(&mask) {
-                Some(causal) => *causal,
-                None => {
-                    let found = always(model, mask, [&new, &past], is_causal)?;
-                    causal.insert(mask, found);
-                    found
+            let window = match windows.get(&mask) {
+                Some(window) => *window,
+                None => *windows.entry(mask).or_insert(window(model, mask, [&new, &past])?),
+            };
+            let op: Box<dyn TypedOp> = match window {
+                None => continue,
+                Some(usize::MAX) => Box::new(Sdpa { is_causal: true, ..op.clone() }),
+                Some(window) => {
+                    // What computes it does so in f32, and gives the type of the queries.
+                    let queries = model.outlet_fact(node.inputs[0])?.datum_type;
+                    if op.out_dt != queries {
+                        continue;
+                    }
+                    let scale = op.scale.as_ref().map(|t| t.cast_to_scalar()).transpose()?;
+                    Box::new(WindowSdpa { window, scale })
                 }
             };
-            if causal {
-                let op = Sdpa { is_causal: true, ..op.clone() };
-                let inputs = &node.inputs[..3];
-                patches.push(TypedModelPatch::replace_single_op(model, node, inputs, op)?);
-            }
+            patches.push(TypedModelPatch::replace_single_op(model, node, &node.inputs[..3], op)?);
         }
         for patch in patches {
             patch.apply(model)?;
@@ -196,7 +227,9 @@ impl ModelTransform for SeveralSequencesTransform {
             }
             let reads_cache = node.inputs.iter().any(|input| caches(input.node));
             ensure!(
-                !reads_cache || node.op_as::<Sdpa>().is_some_and(|_| node.inputs.len() == 3),
+                !reads_cache
+                    || node.inputs.len() == 3
+                        && (node.op_is::<Sdpa>() || node.op_is::<WindowSdpa>()),
                 "{node} reads a cache and is not an attention without a mask"
             );
             for output in &node.outputs {
@@ -220,6 +253,7 @@ impl ModelTransform for SeveralSequencesTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WithTractTransformers;
     use crate::ops::inplace_kv_cache::{InPlaceKvSdpa, Sequences};
     use tract_nnef::tract_core::ops::array::Slice;
     use tract_nnef::tract_core::ops::binary::TypedBinOp;
@@ -308,13 +342,40 @@ mod tests {
     }
 
     #[test]
-    fn masks_with_a_window_stay() -> TractResult<()> {
-        for window in [2, 4096] {
-            let mut windowed = model(window)?;
-            CausalSdpaTransform.transform(&mut windowed)?;
-            assert!(windowed.node_by_name("mask").is_ok());
-            assert!(SeveralSequencesTransform.transform(&mut windowed).is_err());
+    fn masks_with_a_window_go() -> TractResult<()> {
+        // The last position hidden is `window` before: as many are seen.
+        for window in [2, 5, 4096] {
+            let before = model(window)?;
+            let mut after = before.clone();
+            CausalSdpaTransform.transform(&mut after)?;
+            let found = after.nodes().iter().find_map(|n| n.op_as::<WindowSdpa>());
+            assert_eq!(found.context("No window")?.window, window as usize);
+            assert!(after.node_by_name("mask").is_err());
+            let mut together = before.clone();
+            SeveralSequencesTransform.transform(&mut together)?;
+            let mut before = before.into_optimized()?.into_runnable()?.spawn()?;
+            let mut after = after.into_optimized()?.into_runnable()?.spawn()?;
+            let together = together.into_optimized()?;
+            assert!(together.nodes().iter().any(|n| n.op_is::<InPlaceKvSdpa>()));
+            for (seed, len) in [5, 1, 1, 3].into_iter().enumerate() {
+                let expected = before.run(tvec!(tokens(len, seed)?))?;
+                let got = after.run(tvec!(tokens(len, seed)?))?;
+                got[0].close_enough(&expected[0], Approximation::Approximate)?;
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_go_through_nnef() -> TractResult<()> {
+        let mut model = model(3)?;
+        CausalSdpaTransform.transform(&mut model)?;
+        let nnef = tract_nnef::nnef().with_tract_transformers();
+        let mut file = vec![];
+        nnef.write_to_tar(&model, &mut file)?;
+        let back = nnef.model_for_read(&mut &*file)?;
+        let op = back.nodes().iter().find_map(|n| n.op_as::<WindowSdpa>());
+        assert_eq!(op, Some(&WindowSdpa { window: 3, scale: Some(0.01) }));
         Ok(())
     }
 

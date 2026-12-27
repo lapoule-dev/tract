@@ -502,13 +502,13 @@ impl TypedOp for Sdpa {
             if q_head_dim == v_head_dim && !too_short {
                 // A cache feeding this attention and nothing else is grown in place
                 // instead, the fused op running the same kernel over its own buffers.
+                let scale = self.scale.as_ref().map(|t| t.cast_to_scalar()).transpose()?;
+                let op = FlashSdpaOp { causal: self.is_causal, window: None, scale };
                 if let Some(patch) =
-                    crate::ops::inplace_kv_cache::fuse_inplace_kv_sdpa(model, node, self)?
+                    crate::ops::inplace_kv_cache::fuse_inplace_kv_sdpa(model, node, op.clone())?
                 {
                     return Ok(Some(patch));
                 }
-                let scale = self.scale.as_ref().map(|t| t.cast_to_scalar()).transpose()?;
-                let op = FlashSdpaOp { causal: self.is_causal, scale };
                 TypedModelPatch::replace_single_op(model, node, &node.inputs, op).map(Some)
             } else {
                 self.patch_sdpa(model, node)
