@@ -240,6 +240,9 @@ impl TypedOp for LazyIm2Col {
     as_op!();
 }
 
+/// The narrowest panel gathered run by run where it is not one run.
+pub(crate) const MIN_POINTS_BY_RUNS: usize = 24;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LazyIm2colInput {
     tensor: TValue,
@@ -308,6 +311,79 @@ impl LazyIm2colInput {
             for k_offset in &self.im2col.k_byte_offsets[k_range] {
                 let row = ptr.wrapping_offset(*k_offset) as *const T;
                 writer.write_slice(std::slice::from_raw_parts(row, R));
+            }
+        }
+    }
+
+    /// The gather of points cut in runs of consecutive elements, as a wide panel over several
+    /// rows of an image is: one copy per run and row.
+    fn input_runs<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n_range: Range<isize>,
+    ) {
+        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let runs: TVec<(isize, usize)> = offsets
+            .chunk_by(|a, b| b - a == size_of::<T>() as isize)
+            .map(|run| (run[0], run.len()))
+            .collect();
+        // SAFETY: the caller knows these points and taps to be inside the input.
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            let k_range = k_range.start as usize..k_range.end as usize;
+            for k_offset in &self.im2col.k_byte_offsets[k_range] {
+                for (n_offset, len) in &runs {
+                    let run = ptr.wrapping_offset(k_offset + n_offset) as *const T;
+                    writer.write_slice(std::slice::from_raw_parts(run, *len));
+                }
+            }
+        }
+    }
+
+    /// Whether a wide panel is better gathered by [`Self::input_points`] than run by run: its
+    /// points, strided, are not consecutive elements.
+    fn strided<T>(&self, n_range: &Range<isize>) -> bool {
+        let n = n_range.start as usize;
+        let offsets = &self.im2col.n_byte_offsets;
+        n_range.len() >= 2 && offsets[n + 1] - offsets[n] != size_of::<T>() as isize
+    }
+
+    /// The gather of a wide panel point by point. `masks` holds the taps inside the input for
+    /// each point, if some are not: these read as zero.
+    fn input_points<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n_range: Range<isize>,
+        masks: Option<&[u64]>,
+    ) {
+        let taps = self.im2col.taps;
+        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let all = masks.map_or(u64::MAX, |masks| masks.iter().fold(u64::MAX, |a, b| a & b));
+        let mut row = [T::default(); 64];
+        let row = &mut row[..offsets.len()];
+        // SAFETY: points and taps are inside the input, but for those that `masks` leaves out.
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            for k in k_range.start as usize..k_range.end as usize {
+                let ptr = ptr.wrapping_offset(self.im2col.k_byte_offsets[k]);
+                // Masks are for 64 taps at most.
+                let tap = if masks.is_some() { 1 << (k % taps) } else { 1u64 };
+                if let Some(masks) = masks.filter(|_| all & tap == 0) {
+                    for ((item, offset), mask) in row.iter_mut().zip(offsets).zip(masks) {
+                        *item = if mask & tap != 0 {
+                            *(ptr.wrapping_offset(*offset) as *const T)
+                        } else {
+                            T::default()
+                        };
+                    }
+                } else {
+                    for (item, offset) in row.iter_mut().zip(offsets) {
+                        *item = *(ptr.wrapping_offset(*offset) as *const T);
+                    }
+                }
+                writer.write_slice(row);
             }
         }
     }
@@ -517,6 +593,12 @@ impl LazyIm2colInput {
             let masks = &mut masks[..n_range.len()];
             let points = n_range.start as usize..n_range.end as usize;
             if point_tap_masks(&self.im2col.axis_tap_masks, self.im2col.taps, points, masks) {
+                if n_range.len() >= MIN_POINTS_BY_RUNS {
+                    if self.strided::<T>(&n_range) {
+                        return self.input_points(writer, k_range, n_range, Some(masks));
+                    }
+                    return self.input_checked_runs(writer, k_range, n_range, masks);
+                }
                 return self.input_checked(writer, k_range, n_range, masks);
             }
         }
@@ -533,8 +615,17 @@ impl LazyIm2colInput {
                 6 => return self.input_run::<T, 6>(writer, k_range, n_range.start),
                 8 => return self.input_run::<T, 8>(writer, k_range, n_range.start),
                 16 => return self.input_run::<T, 16>(writer, k_range, n_range.start),
+                32 => return self.input_run::<T, 32>(writer, k_range, n_range.start),
+                48 => return self.input_run::<T, 48>(writer, k_range, n_range.start),
+                64 => return self.input_run::<T, 64>(writer, k_range, n_range.start),
                 _ => (),
             }
+        }
+        if n_range.len() >= MIN_POINTS_BY_RUNS {
+            if self.strided::<T>(&n_range) && n_range.len() <= 64 {
+                return self.input_points(writer, k_range, n_range, None);
+            }
+            return self.input_runs(writer, k_range, n_range);
         }
         match n_range.len() {
             8 => return self.input_8n(writer, k_range, n_range.start),
@@ -625,6 +716,54 @@ impl LazyIm2colInput {
 }
 
 impl LazyIm2colInput {
+    /// The gather of a wide border panel: each tap's points are cut once in runs, either of
+    /// consecutive elements of the input or outside of it, then copied or zeroed run by run.
+    fn input_checked_runs<T: Datum + Copy>(
+        &self,
+        writer: &mut impl PackingWriter<T>,
+        k_range: Range<isize>,
+        n_range: Range<isize>,
+        masks: &[u64],
+    ) {
+        let taps = self.im2col.taps;
+        let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
+        let runs: Vec<TVec<(Option<isize>, usize)>> = (0..taps)
+            .map(|tap| {
+                let mut runs: TVec<(Option<isize>, usize)> = tvec!();
+                for (offset, mask) in offsets.iter().zip(masks) {
+                    let start = (mask & (1 << tap) != 0).then_some(*offset);
+                    match (runs.last_mut(), start) {
+                        (Some((None, len)), None) => *len += 1,
+                        (Some((Some(first), len)), Some(offset))
+                            if offset == *first + (*len * size_of::<T>()) as isize =>
+                        {
+                            *len += 1
+                        }
+                        _ => runs.push((start, 1)),
+                    }
+                }
+                runs
+            })
+            .collect();
+        let zeros = [T::default(); 64];
+        // SAFETY: a run has a start only where `masks` says that its points are inside the input.
+        unsafe {
+            let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
+            for k in k_range.start as usize..k_range.end as usize {
+                let ptr = ptr.wrapping_offset(self.im2col.k_byte_offsets[k]);
+                for (start, len) in &runs[k % taps] {
+                    writer.write_slice(match start {
+                        Some(offset) => std::slice::from_raw_parts(
+                            ptr.wrapping_offset(*offset) as *const T,
+                            *len,
+                        ),
+                        None => &zeros[..*len],
+                    });
+                }
+            }
+        }
+    }
+
     /// The gather of a border panel: a tap outside the input writes zero. Most taps of a border
     /// panel are inside the input for all of its points, so each tap's points are summed up
     /// once and a fully inside tap row gathers without a per-element check.
