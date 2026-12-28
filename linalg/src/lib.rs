@@ -60,6 +60,7 @@ pub mod generic;
 pub mod knobs;
 pub mod multithread;
 pub mod quantize;
+pub mod state_space;
 pub mod topology;
 mod vectorized;
 pub mod winograd_f16;
