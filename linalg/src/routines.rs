@@ -18,6 +18,7 @@
 //! What a build could not assemble at all is not declared, so an absent descriptor means "no
 //! such kernel", never "this toolchain skipped it".
 use crate::element_wise::{ElementWise, ElementWiseKer};
+use crate::frame::attention::{Head, Sight};
 use crate::isa::{Arch, Isa, IsaReq, IsaSet, LEVEL_BOOST};
 use crate::lut::Lut;
 use crate::reduce::{MapReduce, MapReduceKer, Reduce, ReduceKer};
@@ -64,6 +65,8 @@ pub enum Func {
     ConvW4,
     /// Softmax over every row of a row-major buffer, in one call.
     SoftmaxRows,
+    /// The attention of one head: products of queries by keys, softmax, weighted sum of the values.
+    Attention,
 }
 
 impl Func {
@@ -90,7 +93,7 @@ impl Func {
         ]
     };
 
-    pub const ALL: [Func; 39] = [
+    pub const ALL: [Func; 40] = [
         Func::Sigmoid,
         Func::Tanh,
         Func::Silu,
@@ -130,6 +133,7 @@ impl Func {
         Func::DepthwiseRows,
         Func::DepthwiseS2,
         Func::SumWide,
+        Func::Attention,
     ];
 
     /// Where this function sits in [`Self::ALL`], which is what indexes the dispatch table.
@@ -160,6 +164,7 @@ impl Func {
             Func::DepthwiseRows => 36,
             Func::DepthwiseS2 => 37,
             Func::SumWide => 38,
+            Func::Attention => 39,
         }
     }
 
@@ -207,6 +212,7 @@ impl Func {
             Func::DepthwiseC => "depthwise_c",
             Func::ConvW4 => "conv_w4",
             Func::SoftmaxRows => "softmax_rows",
+            Func::Attention => "attention",
             Func::DepthwiseRows => "depthwise_rows",
             Func::DepthwiseS2 => "depthwise_s2",
         }
@@ -392,6 +398,12 @@ pub type DepthwiseS2F16 = unsafe fn(*const f16, *mut f16, &[f16], f16, usize, us
 /// [`Func::Softmax2`] and [`Func::MulByScalar`] kernels of the same host.
 pub type SoftmaxRowsF32 = unsafe fn(&mut [f32], usize);
 
+/// What [`crate::frame::attention::attend`] runs.
+///
+/// # Safety
+/// Keys and values must hold `len` rows of `dim`, and `out` as many whole rows as `queries`.
+pub type AttentionF32 = unsafe fn(&Head, &[f32], &Sight, &mut [f32]);
+
 /// Four convolution output runs of `len` contiguous points, channel `o` written from
 /// `output.offset(o * oc_stride)`. Point `i` of channel `o` is `bias[o]` plus every
 /// `taps[o * offsets.len() + t] * input[offsets[t] + i * in_stride]`, so `taps` holds the four
@@ -492,6 +504,11 @@ pub enum RoutineFactory {
         name: &'static str,
         run: SoftmaxRowsF32,
     },
+    /// The attention of one head, a plain function as well.
+    AttentionF32 {
+        name: &'static str,
+        run: AttentionF32,
+    },
 }
 
 /// One kernel, enumerable uniformly on every host.
@@ -528,7 +545,8 @@ impl Routine {
             | RoutineFactory::DepthwiseCF32 { .. }
             | RoutineFactory::DepthwiseRowsF32 { .. }
             | RoutineFactory::ConvW4F32 { .. }
-            | RoutineFactory::SoftmaxRowsF32 { .. } => DatumType::F32,
+            | RoutineFactory::SoftmaxRowsF32 { .. }
+            | RoutineFactory::AttentionF32 { .. } => DatumType::F32,
             RoutineFactory::F16(_)
             | RoutineFactory::F16Param(_)
             | RoutineFactory::F16Reduce(_)
@@ -568,6 +586,7 @@ impl Routine {
             RoutineFactory::DepthwiseS2F16 { name, .. } => name,
             RoutineFactory::ConvW4F32 { name, .. } => name,
             RoutineFactory::SoftmaxRowsF32 { name, .. } => name,
+            RoutineFactory::AttentionF32 { name, .. } => name,
             RoutineFactory::LutU8 { name, .. } => name(),
             RoutineFactory::BinF32 { name, .. }
             | RoutineFactory::BinF16 { name, .. }
@@ -908,6 +927,14 @@ pub fn softmax_rows_f32() -> Option<impl Fn(&mut [f32], usize) + Copy + Send + S
     }
 }
 
+/// The attention kernel this host runs. There is always one, the generic one at least.
+pub fn attention_f32() -> AttentionF32 {
+    match native_best(Func::Attention, DatumType::F32).map(|r| &r.factory) {
+        Some(RoutineFactory::AttentionF32 { run, .. }) => *run,
+        _ => unreachable!("the generic attention is always declared"),
+    }
+}
+
 /// The look-up table kernel this host runs, over the table the caller owns.
 pub fn lut_u8(table: &[u8; 256]) -> TractResult<Box<dyn Lut>> {
     match Func::Lut.best_here(DatumType::U8)?.factory {
@@ -999,6 +1026,12 @@ macro_rules! submit_routine {
      $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
         submit_routine!(@@ $arch, $func,
             $crate::routines::RoutineFactory::SoftmaxRowsF32 { name: $name, run: $run }
+            $(, isa($($isa),+))? $(, boost($boost))?);
+    };
+    (@ $arch:expr; AttentionF32, $func:ident, $name:literal, $run:path
+     $(, isa($($isa:ident),+))? $(, boost($boost:expr))?) => {
+        submit_routine!(@@ $arch, $func,
+            $crate::routines::RoutineFactory::AttentionF32 { name: $name, run: $run }
             $(, isa($($isa),+))? $(, boost($boost))?);
     };
     (@ $arch:expr; BinF32, BinByScalar($op:ident), $ker:path
@@ -1271,7 +1304,8 @@ mod tests {
                     | RoutineFactory::DepthwiseRowsF16 { name, .. }
                     | RoutineFactory::DepthwiseS2F16 { name, .. }
                     | RoutineFactory::ConvW4F32 { name, .. }
-                    | RoutineFactory::SoftmaxRowsF32 { name, .. } => Ok(name),
+                    | RoutineFactory::SoftmaxRowsF32 { name, .. }
+                    | RoutineFactory::AttentionF32 { name, .. } => Ok(name),
                     RoutineFactory::LutU8 { name, .. } => lut_u8(&[0u8; 256]).map(|_| name()),
                     RoutineFactory::BinF32 { name, .. }
                     | RoutineFactory::BinF16 { name, .. }

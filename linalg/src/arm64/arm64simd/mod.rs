@@ -3,6 +3,7 @@ mod by_scalar;
 mod conv_w4;
 mod depthwise;
 mod exp;
+mod flash_attention;
 mod gelu;
 mod gelu_fused;
 mod hardswish;
