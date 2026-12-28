@@ -1,0 +1,12 @@
+[package]
+name = "runner"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+tract-core = { path = "../tract/core" }
+tract-onnx = { path = "../tract/onnx" }
+tract-linalg = { path = "../tract/linalg", features = ["multithread-mm"] }
+[profile.release]
+codegen-units = 16
+incremental = false
+[workspace]
