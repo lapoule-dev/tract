@@ -5,8 +5,7 @@ FLAGS = set(next(l for l in open("/proc/cpuinfo") if l.startswith("flags")).spli
 MODELS = {"encoder": "1,1024,256", "encoder_q8": "1,1024,256", "minilm": "8,32", "minilm_q8": "8,32", "resnet50": "1,3,224,224", "resnet50_q8": "1,3,224,224"}
 # Each change, with the models it is expected to speed up and those it might slow down.
 PLAN = {
-    "insert-axis": ["resnet50_q8", "encoder"], "vex": ["minilm_q8", "resnet50_q8"], "merge": ["resnet50_q8", "minilm_q8"],
-    "store-axis": ["encoder", "encoder_q8", "minilm", "minilm_q8", "resnet50"], "batched": ["encoder", "encoder_q8", "minilm", "minilm_q8", "resnet50_q8"],
+    "store-axis": list(MODELS), "merge": ["resnet50_q8", "minilm_q8"], "batched": [m for m in MODELS if m != "resnet50"],
 }
 def cpus():
     """One logical cpu for each physical core."""
@@ -51,9 +50,6 @@ def main(rounds):
     def save(): json.dump(raw, open("results/raw.json", "w"))
     def shuffled(x): x = list(x); rng.shuffle(x); return x
     for r in range(rounds):
-        for b in shuffled(["base", "control", "vex"]):
-            for l in p.check_output(["taskset", "-c", CORES[0], f"bin/{b}", "kern", "time"], text=True, stderr=p.DEVNULL).splitlines():
-                k, s, a, m, q = l.split(); raw.setdefault(f"kernel|{k} {s} along {a}", {}).setdefault(b, []).append((float(m), float(q)))
         for m in MODELS:
             who = ["base", "control", *(c for c, ms in PLAN.items() if m in ms)]
             for isa in isas(m):
@@ -64,7 +60,7 @@ def main(rounds):
     md.append("Each change is the median over rounds of its ratio to the base of the same round, with its 95% interval. The control is a second copy of the base: a change no larger than its own says nothing.\n")
     md += ["| what | version | base, median (best) | version, median (best) | on medians | on best times |", "|---|---|---|---|---|---|"]
     for k, d in raw.items():
-        unit = "us" if k.startswith("kernel") else "ms"; f = lambda v: f"{st.median(x[0] for x in v):.4g} ({min(x[1] for x in v):.4g}) {unit}"
+        f = lambda v: f"{st.median(x[0] for x in v):.4g} ({min(x[1] for x in v):.4g}) ms"
         for b in d:
             if b != "base": md.append(f"| {k.split('|')[1]} | {b} | {f(d['base'])} | {f(d[b])} | " + " | ".join(pc([x[i] / y[i] for x, y in zip(d[b], d['base'])]) for i in (0, 1)) + " |")
     open("results/report.md", "w").write("\n".join(md) + "\n"); print("\n".join(md))

@@ -1,9 +1,11 @@
 #!/bin/bash
-# run.sh [setup|build|check|measure|all]: compares five changes of tract, each alone, with their common base.
+# run.sh [setup|build|check|measure|all]: compares three changes of tract, each alone, with their common base.
 # Needs Ubuntu, sudo for the packages, and a machine that does nothing else. Everything stays in this directory.
 set -euo pipefail; cd "$(dirname "$0")"; export PATH="$HOME/.cargo/bin:$PATH"
 REPO=${REPO:-https://github.com/lapoule-dev/tract}
-VERSIONS="base:dc4ec38 insert-axis:cced788 vex:9b3b577 merge:3122305 store-axis:7c88b79 batched:b88add8 control:dc4ec38"
+BASE=46b717e
+# version:commit, each put alone on the base.
+VERSIONS="base:$BASE store-axis:a042fa9 merge:3122305 batched:b88add8 control:$BASE"
 setup() {
   sudo apt-get update -q; sudo apt-get install -yq build-essential git python3-venv curl util-linux
   command -v cargo >/dev/null || curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -19,7 +21,8 @@ build() {
     # `control` is a second copy of the base: the control.
     if [ "$n" = control ]; then cp bin/base bin/control; continue; fi
     [ -f "bin/$n" ] && continue
-    git -C tract checkout -q -f --detach "$h"
+    git -C tract checkout -q -f --detach "$BASE"
+    [ "$n" = base ] || git -C tract cherry-pick --no-commit "$h"
     (cd runner && cargo build --release -q); cp runner/target/release/runner "bin/$n"; echo "built $n $h"
   done
 }
