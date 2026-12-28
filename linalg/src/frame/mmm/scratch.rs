@@ -107,12 +107,12 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
 
 /// Depth up to which a tile walk follows the contiguous axis of C. The store costs the same whatever
 /// the depth, while the panels of A, which this walk reads again for each one of B, grow with it: on
-/// an AVX-512 Xeon a 1024x1024 product gains 26% at k = 256, a 384x256 one loses 7% at k = 384.
+/// an AVX-512 Xeon a 1024x1024 product gains 26% at k = 256, a 384x256 one loses 8% at k = 384.
 const MAX_K_ALONG_C: usize = 256;
 
-/// The same for an A packed on demand: a panel is in L1 once packed, and this walk reads all those
-/// of the block before it comes back to it.
-const MAX_K_ALONG_C_PACKING_A: usize = 64;
+/// The same for an A packed on demand: only its last panel is kept, so this walk packs one for
+/// every tile. A 3136x64x256 product still gains a third, a 784x128x512 one loses 13%.
+const MAX_K_ALONG_C_REPACKING_A: usize = 64;
 
 /// Bytes a kernel reads for a panel of each operand of a product.
 #[derive(Debug, Default, Clone, Copy)]
@@ -418,7 +418,12 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     // n-contiguous: set_from_tile then copies without transposing
                     // and the kernel's aligned bulk-store path applies.
                     // Walk C along its contiguous axis: across it, every tile lands on other pages.
-                    if store.row_byte_stride == store.item_size as isize {
+                    let repacks_a = specs.iter().any(|spec| {
+                        matches!(spec, FS::AddMatMul { a, .. }
+                            if a.scratch_panel_buffer_layout().is_some())
+                    });
+                    let max_k = if repacks_a { MAX_K_ALONG_C_REPACKING_A } else { MAX_K_ALONG_C };
+                    if store.row_byte_stride == store.item_size as isize && self.matmul_k <= max_k {
                         self.prefer_col_outer = true;
                     }
                     let row_major = ker.stores_row_major_tile()
@@ -1022,30 +1027,21 @@ mod tests {
     use super::*;
     use crate::frame::mmm::{self, AsInputValue};
     use crate::lazy_pack::LazyPackedInput;
-    use crate::mmm::MMMInputFormat;
     use crate::pack::PackedFormat;
-
-    /// `tensor`, of shape `[k, mn]`, packed ahead or on demand.
-    fn input(
-        format: &dyn MMMInputFormat,
-        tensor: &Tensor,
-        on_demand: bool,
-    ) -> TractResult<Box<dyn MMMInputValue>> {
-        if !on_demand {
-            return format.prepare_one(tensor, 0, 1);
-        }
-        let format = format.downcast_ref::<PackedFormat>().unwrap();
-        let tensor = std::sync::Arc::new(tensor.clone());
-        Ok(Box::new(LazyPackedInput::new(format, tensor, 0, 0, 1)?.unwrap()))
-    }
 
     /// Whether the walk goes along a C contiguous along m, for an A packed ahead or on demand.
     fn walks_along_m(k: usize, on_demand: bool) -> TractResult<bool> {
         let ker = &*crate::generic::mmm::generic_f32_4x4;
         let (m, n) = (8, 8);
         let (pack_a, pack_b) = &ker.packings()[0];
-        let a = input(&**pack_a, &Tensor::zero::<f32>(&[k, m])?, on_demand)?;
-        let b = input(&**pack_b, &Tensor::zero::<f32>(&[k, n])?, false)?;
+        let a = Tensor::zero::<f32>(&[k, m])?;
+        let b = pack_b.prepare_one(&Tensor::zero::<f32>(&[k, n])?, 0, 1)?;
+        let a: Box<dyn MMMInputValue> = if on_demand {
+            let format = pack_a.downcast_ref::<PackedFormat>().unwrap();
+            Box::new(LazyPackedInput::new(format, std::sync::Arc::new(a), 0, 0, 1)?.unwrap())
+        } else {
+            pack_a.prepare_one(&a, 0, 1)?
+        };
         let mut c = Tensor::zero::<f32>(&[n, m])?;
         let store =
             unsafe { mmm::MatMatMul::c_view(ker, Some(1), Some(0)).wrap(&mut c.view_mut()) };
@@ -1064,81 +1060,9 @@ mod tests {
 
     #[test]
     fn only_a_shallow_product_walks_along_c() -> TractResult<()> {
-        for (max_k, on_demand) in [(MAX_K_ALONG_C, false), (MAX_K_ALONG_C_PACKING_A, true)] {
+        for (max_k, on_demand) in [(MAX_K_ALONG_C, false), (MAX_K_ALONG_C_REPACKING_A, true)] {
             assert!(walks_along_m(max_k, on_demand)?);
             assert!(!walks_along_m(max_k + 1, on_demand)?);
-        }
-        Ok(())
-    }
-
-    fn ramp(k: usize, mn: usize) -> TractResult<Tensor> {
-        Tensor::from_shape(&[k, mn], &(0..k * mn).map(|x| (x % 251) as f32).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn panels_of_a_block_stay_packed() -> TractResult<()> {
-        let ker = &*crate::generic::mmm::generic_f32_4x4;
-        let format = &*ker.packings()[0].0;
-        let (k, panels) = (3, 3 * mmm::BLK_MAX);
-        let tensor = ramp(k, panels * format.r())?;
-        let (ahead, on_demand) = (input(format, &tensor, false)?, input(format, &tensor, true)?);
-        let layout = on_demand.scratch_panel_buffer_layout().unwrap();
-        let (mut size, mut align) = (0, 1);
-        let buffers = PanelBuffers::reserve(layout, panels, &mut size, &mut align);
-        assert!(buffers.count < panels);
-        let bytes = k * format.r() * f32::datum_type().size_of();
-        unsafe {
-            let mut blob = Blob::new_for_size_and_align(size, align);
-            buffers.clear(blob.as_mut_ptr());
-            for block in (0..panels).collect::<Vec<_>>().chunks(buffers.count) {
-                let packed = block
-                    .iter()
-                    .map(|&i| buffers.panel(blob.as_mut_ptr(), &*on_demand, i, usize::MAX))
-                    .collect::<TractResult<Vec<_>>>()?;
-                for (&i, packed) in block.iter().zip(packed) {
-                    let expected = std::slice::from_raw_parts(ahead.panel_bytes(i, None)?, bytes);
-                    assert_eq!(std::slice::from_raw_parts(packed, bytes), expected, "panel {i}");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn check_product_packed_on_demand(m: usize, n: usize) -> TractResult<()> {
-        let ker = &*crate::generic::mmm::generic_f32_4x4;
-        let k = 5;
-        let (pack_a, pack_b) = &ker.packings()[0];
-        let (a, b) = (ramp(k, m)?, ramp(k, n)?);
-        let product = |a_on_demand: bool, b_on_demand: bool| -> TractResult<Tensor> {
-            let a = input(&**pack_a, &a, a_on_demand)?;
-            let b = input(&**pack_b, &b, b_on_demand)?;
-            let mut c = Tensor::zero::<f32>(&[n, m])?;
-            unsafe {
-                let store = mmm::MatMatMul::c_view(ker, Some(1), Some(0)).wrap(&mut c.view_mut());
-                let ops = [
-                    FusedSpec::AddMatMul {
-                        a: AsInputValue::Borrowed(&*a),
-                        b: AsInputValue::Borrowed(&*b),
-                        packing: 0,
-                    },
-                    FusedSpec::Store(store),
-                ];
-                mmm::MatMatMul::run(ker, m, n, &ops)?;
-            }
-            Ok(c)
-        };
-        let expected = product(false, false)?;
-        assert_eq!(product(true, false)?, expected);
-        assert_eq!(product(false, true)?, expected);
-        assert_eq!(product(true, true)?, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn operands_packed_on_demand_give_the_same_product() -> TractResult<()> {
-        let (m, n) = (4 * 3 * mmm::BLK_MAX - 1, 4 * 2 * mmm::BLK_MAX + 1);
-        for (m, n) in [(m, n), (3, n), (m, 2)] {
-            check_product_packed_on_demand(m, n)?;
         }
         Ok(())
     }

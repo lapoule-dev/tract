@@ -466,11 +466,14 @@ impl EinSumMatMul {
         node: &TypedNode,
         compute_dt: DatumType,
     ) -> Option<bool> {
-        let axis = tract_linalg::MmmDispatch::native().vector_store_axis(compute_dt)?;
+        let prefer = tract_linalg::MmmDispatch::native().store_preference(compute_dt)?;
         if self.m.as_i64()? < MIN_STORE_VECTOR || self.n.as_i64()? < MIN_STORE_VECTOR {
             return None;
         }
-        let (wanted, other) = match axis {
+        if self.k.as_i64()? as usize > prefer.max_k {
+            return None;
+        }
+        let (wanted, other) = match prefer.axis {
             StoreAxis::M => (self.c_m(), self.c_n()),
             StoreAxis::N => (self.c_n(), self.c_m()),
         };
