@@ -24,6 +24,7 @@ unsafe fn kernel_f32_4x1(mut pnl: *const FusedKerSpec<f32>) -> isize {
         while !pnl.is_null() {
             match *pnl {
                 FusedKerSpec::Done => break,
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::Clear => wasm_set!(f32x4_splat(0.0); ab),
                 FusedKerSpec::LoadTile(_cols, rows) => ab = v128_load(rows as *const v128),
                 FusedKerSpec::ScalarMin(a) => wasm_bin_sv!(f32x4_min, f32x4_splat(a); ab),
@@ -137,6 +138,7 @@ unsafe fn kernel_f32_8x1(mut pnl: *const FusedKerSpec<f32>) -> isize {
         while !pnl.is_null() {
             match *pnl {
                 FusedKerSpec::Done => break,
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::Clear => wasm_set!(f32x4_splat(0.0); ab_top, ab_bot),
                 FusedKerSpec::LoadTile(_cols, rows) => wasm_load_indexed!(rows; ab_top, ab_bot),
                 FusedKerSpec::ScalarMin(a) => {
@@ -298,6 +300,7 @@ unsafe fn kernel_f32_16x1(mut pnl: *const FusedKerSpec<f32>) -> isize {
         while !pnl.is_null() {
             match *pnl {
                 FusedKerSpec::Done => break,
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::Clear => wasm_set!(f32x4_splat(0.0); ab_q0, ab_q1, ab_q2, ab_q3),
                 FusedKerSpec::LoadTile(_cols, rows) => {
                     wasm_load_indexed!(rows; ab_q0, ab_q1, ab_q2, ab_q3)
@@ -462,6 +465,7 @@ unsafe fn kernel_f32_32x1(mut pnl: *const FusedKerSpec<f32>) -> isize {
         while !pnl.is_null() {
             match *pnl {
                 FusedKerSpec::Done => break,
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::Clear => {
                     wasm_set!(f32x4_splat(0.0); ab_q0, ab_q1, ab_q2, ab_q3, ab_q4, ab_q5, ab_q6, ab_q7)
                 }

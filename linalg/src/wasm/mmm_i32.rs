@@ -24,7 +24,8 @@ unsafe fn kernel_i32<const NR: usize>(mut pnl: *const FusedKerSpec<i32>) -> isiz
             }
             match *pnl {
                 FusedKerSpec::Done => break,
-                FusedKerSpec::Clear => ab = [[0i32; NR]; 4],
+                FusedKerSpec::Dequantize { .. } => return 1,
+                FusedKerSpec::Clear => ab = [[0i32; 4]; 4],
                 FusedKerSpec::LoadTile(col_major, _row_major) => {
                     for row in 0..4 {
                         for col in 0..NR {
