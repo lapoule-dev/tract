@@ -506,6 +506,9 @@ mod test {
 
     #[test]
     fn packs_views_as_tensors() -> TractResult<()> {
+        if !MatMatMulKer::runnable(&*avx512amx_mmm_f32_32x32) {
+            return Ok(());
+        }
         for pairs in [false, true] {
             view_matches_tensor(&PackedBf16Pieces { pairs }, 64, 48)?;
             view_matches_tensor(&PackedBf16Pieces { pairs }, 5, 7)?;
