@@ -7,6 +7,7 @@ use crate::frame::attention::vector::Vector;
 use crate::frame::attention::{Head, Sight};
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+use tract_data::prelude::f16;
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
@@ -19,6 +20,11 @@ impl Vector for Avx512 {
     #[inline(always)]
     unsafe fn load(from: *const f32) -> Self {
         unsafe { Avx512(_mm512_loadu_ps(from)) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_half(from: *const f16) -> Self {
+        unsafe { Avx512(_mm512_cvtph_ps(_mm256_loadu_si256(from.cast()))) }
     }
 
     #[inline(always)]
@@ -93,6 +99,11 @@ impl Vector for Avx2 {
     }
 
     #[inline(always)]
+    unsafe fn load_half(from: *const f16) -> Self {
+        unsafe { Avx2(_mm256_cvtph_ps(_mm_loadu_si128(from.cast()))) }
+    }
+
+    #[inline(always)]
     unsafe fn store(self, to: *mut f32) {
         unsafe { _mm256_storeu_ps(to, self.0) }
     }
@@ -164,24 +175,50 @@ impl Vector for Avx2 {
 /// The host must have AVX-512.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn attention_avx512_f32(head: &Head, queries: &[f32], sight: &Sight, out: &mut [f32]) {
+unsafe fn attention_avx512_f32(head: &Head<f32>, queries: &[f32], sight: &Sight, out: &mut [f32]) {
     // SAFETY: the caller vouches for the instructions.
-    unsafe { attend_with::<Avx512>(head, queries, sight, out) }
+    unsafe { attend_with::<Avx512, _>(head, queries, sight, out) }
 }
 
-bail_stub!(x86_64; unsafe fn attention_avx512_f32(&Head, &[f32], &Sight, &mut [f32]));
+bail_stub!(x86_64; unsafe fn attention_avx512_f32(&Head<f32>, &[f32], &Sight, &mut [f32]));
 
 submit_routine!(x86_64; AttentionF32, Attention, "x86_64_avx512_attention_f32", attention_avx512_f32, isa(X86_64Avx512f));
 
 /// # Safety
-/// The host must have AVX2 and FMA.
+/// The host must have AVX-512.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn attention_fma_f32(head: &Head, queries: &[f32], sight: &Sight, out: &mut [f32]) {
+#[target_feature(enable = "avx512f")]
+unsafe fn attention_avx512_f16(head: &Head<f16>, queries: &[f32], sight: &Sight, out: &mut [f32]) {
     // SAFETY: the caller vouches for the instructions.
-    unsafe { attend_with::<Avx2>(head, queries, sight, out) }
+    unsafe { attend_with::<Avx512, _>(head, queries, sight, out) }
 }
 
-bail_stub!(x86_64; unsafe fn attention_fma_f32(&Head, &[f32], &Sight, &mut [f32]));
+bail_stub!(x86_64; unsafe fn attention_avx512_f16(&Head<f16>, &[f32], &Sight, &mut [f32]));
 
-submit_routine!(x86_64; AttentionF32, Attention, "x86_64_fma_attention_f32", attention_fma_f32, isa(X86_64Avx2, X86_64Fma));
+submit_routine!(x86_64; AttentionF16, Attention, "x86_64_avx512_attention_f16", attention_avx512_f16, isa(X86_64Avx512f));
+
+/// # Safety
+/// The host must have AVX2, FMA and F16C.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn attention_fma_f32(head: &Head<f32>, queries: &[f32], sight: &Sight, out: &mut [f32]) {
+    // SAFETY: the caller vouches for the instructions.
+    unsafe { attend_with::<Avx2, _>(head, queries, sight, out) }
+}
+
+bail_stub!(x86_64; unsafe fn attention_fma_f32(&Head<f32>, &[f32], &Sight, &mut [f32]));
+
+submit_routine!(x86_64; AttentionF32, Attention, "x86_64_fma_attention_f32", attention_fma_f32, isa(X86_64Avx2, X86_64Fma, X86_64F16c));
+
+/// # Safety
+/// The host must have AVX2, FMA and F16C.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn attention_fma_f16(head: &Head<f16>, queries: &[f32], sight: &Sight, out: &mut [f32]) {
+    // SAFETY: the caller vouches for the instructions.
+    unsafe { attend_with::<Avx2, _>(head, queries, sight, out) }
+}
+
+bail_stub!(x86_64; unsafe fn attention_fma_f16(&Head<f16>, &[f32], &Sight, &mut [f32]));
+
+submit_routine!(x86_64; AttentionF16, Attention, "x86_64_fma_attention_f16", attention_fma_f16, isa(X86_64Avx2, X86_64Fma, X86_64F16c));
