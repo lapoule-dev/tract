@@ -27,6 +27,7 @@ macro_rules! bin_reference {
     };
 }
 
+pub mod attention;
 #[macro_use]
 pub mod block_quant;
 #[macro_use]

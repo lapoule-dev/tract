@@ -4,6 +4,7 @@ pub mod blocked_conv;
 pub mod by_scalar;
 pub mod erf;
 pub mod exp;
+mod flash_attention;
 pub mod gelu;
 pub mod gelu_exact;
 pub mod hardswish;
