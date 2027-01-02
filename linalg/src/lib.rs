@@ -59,7 +59,10 @@ pub mod cache;
 pub mod generic;
 pub mod knobs;
 pub mod multithread;
+pub mod quantize;
+pub mod sum_i8;
 pub mod topology;
+mod vectorized;
 pub mod winograd_f16;
 pub use frame::weights::WeightType;
 pub use generic::{ScaleShiftAndRound, Scaler};
@@ -99,6 +102,8 @@ pub mod mmm_tiers;
 
 pub use self::frame::mmm::MmmDispatch;
 pub use self::frame::*;
+pub use self::routines::Func;
+pub use self::vectorized::vectorized;
 
 use tract_data::prelude::*;
 
