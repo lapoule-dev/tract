@@ -1,8 +1,10 @@
 pub mod ops;
 mod rewriter;
+mod several_sequences;
 use std::collections::HashSet;
 
 use rewriter::*;
+use several_sequences::*;
 use tract_nnef::internal::*;
 
 register_simple_model_transform!("detect_apply_rope", ApplyRopeTransform);
@@ -16,6 +18,8 @@ register_simple_model_transform!(
 );
 register_simple_model_transform!("unfold_kv_cache", UnfoldKeyValueCacheTransform);
 register_simple_model_transform!("transformers_detect_all", TransformersTransform);
+register_simple_model_transform!("causal_sdpa", CausalSdpaTransform);
+register_simple_model_transform!("several_sequences", SeveralSequencesTransform);
 register_simple_model_transform!(
     "quantize_kv_storage",
     ops::quant_dyn_kv_cache::QuantizeKvStorageTransform { bits: 8 }
@@ -33,6 +37,7 @@ pub fn register(registry: &mut Registry) {
     ops::sdpa::register(registry);
     ops::dyn_kv_cache::register(registry);
     ops::window_kv_cache::register(registry);
+    ops::window_sdpa::register(registry);
     ops::kv_quant::register(registry);
     ops::moe_ffn::register(registry);
     ops::quant_dyn_kv_cache::register(registry);

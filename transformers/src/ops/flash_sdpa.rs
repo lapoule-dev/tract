@@ -1,12 +1,28 @@
 use tract_nnef::internal::*;
 use tract_nnef::tract_ndarray::{Array4, ArrayView4, Ix4, s};
 
+pub use tract_core::tract_linalg::attention::Number;
 use tract_core::tract_linalg::attention::{Head, Sight, attend};
+
+/// Positions out of the window are left out by whole groups of this many, those that the loops go
+/// through together: the others are summed in the same order, to the same bits.
+const GROUP: usize = 64;
+
+/// Queries that follow each other, and what they read: arrays as
+/// [`FlashSdpaOp::flash_attention_gqa`] takes them.
+pub struct Part<'a, T> {
+    pub queries: usize,
+    pub keys: ArrayView4<'a, T>,
+    pub values: ArrayView4<'a, T>,
+    pub mask: Option<ArrayView4<'a, f32>>,
+}
 
 /// Tract operator wrapper.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlashSdpaOp {
     pub causal: bool,
+    /// How many positions a query sees at most, its own and those before: for causal ones only.
+    pub window: Option<usize>,
     pub scale: Option<f32>,
 }
 impl Eq for FlashSdpaOp {}
@@ -17,7 +33,10 @@ impl Op for FlashSdpaOp {
     }
 
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![format!("causal={}, scale={:?}", self.causal, self.scale)])
+        Ok(vec![format!(
+            "causal={}, window={:?}, scale={:?}",
+            self.causal, self.window, self.scale
+        )])
     }
 
     op_as_typed_op!();
@@ -173,9 +192,15 @@ impl FlashSdpaOp {
         v: ArrayView4<f32>,
         mask: Option<ArrayView4<f32>>,
     ) -> Array4<f32> {
+        let queries = q.shape()[2];
+        self.attend_parts(q, &[Part { queries, keys: k, values: v, mask }])
+    }
+
+    /// The same, for queries that do not all read the same keys and values: consecutive ones
+    /// share a part. Keys and values in f16 are half as much memory to go through.
+    pub fn attend_parts<T: Number>(&self, q: ArrayView4<f32>, parts: &[Part<T>]) -> Array4<f32> {
         let (batch_size, num_q_heads, q_len, head_dim) = q.dim();
-        let (_, num_kv_heads, kv_len, _) = k.dim();
-        let group_size = num_q_heads / num_kv_heads;
+        assert_eq!(parts.iter().map(|part| part.queries).sum::<usize>(), q_len);
         let scale = self.scale.unwrap_or((head_dim as f32).recip().sqrt());
 
         let mut out = Array4::<f32>::zeros((batch_size, num_q_heads, q_len, head_dim));
@@ -185,43 +210,68 @@ impl FlashSdpaOp {
         }
         // Heads only share what they read. The keys, then the values, are what takes time to go
         // through.
-        let work = 2 * batch_size * num_q_heads * q_len * kv_len * head_dim;
+        let seen = |part: &Part<T>| {
+            let len = part.keys.shape()[2];
+            self.window.map_or(len, |window| len.min(window))
+        };
+        let read = parts.iter().map(|part| part.queries * seen(part)).sum::<usize>();
+        let work = 2 * batch_size * num_q_heads * read * head_dim;
         let heads = out.as_slice_mut().unwrap();
         let run = |first: usize, heads: &mut [f32]| {
-            for (ix, out) in heads.chunks_exact_mut(head_len).enumerate() {
+            for (ix, mut out) in heads.chunks_exact_mut(head_len).enumerate() {
                 let (b, qh) = ((first + ix) / num_q_heads, (first + ix) % num_q_heads);
                 let queries = q.slice(s!(b, qh, .., ..));
-                let keys = k.slice(s!(b, qh / group_size, .., ..));
-                let values = v.slice(s!(b, qh / group_size, .., ..));
-                let mask = mask.as_ref().map(|m| {
-                    m.slice(s!(b.min(m.shape()[0] - 1), qh.min(m.shape()[1] - 1), .., ..))
-                });
                 // Nothing to copy unless a caller has them in another order.
-                let (queries, keys, values) = (
-                    queries.as_standard_layout(),
-                    keys.as_standard_layout(),
-                    values.as_standard_layout(),
-                );
-                let mask = mask.as_ref().map(|m| m.as_standard_layout());
-                let sight = match &mask {
-                    Some(mask) => Sight::Mask(mask.as_slice().unwrap()),
-                    None if self.causal => Sight::UpTo(kv_len as isize - q_len as isize + 1),
-                    None => Sight::All,
-                };
-                let head = Head {
-                    keys: keys.as_slice().unwrap(),
-                    values: values.as_slice().unwrap(),
-                    dim: head_dim,
-                    len: kv_len,
-                    scale,
-                };
-                attend(&head, queries.as_slice().unwrap(), &sight, out);
+                let queries = queries.as_standard_layout();
+                let mut queries = queries.as_slice().unwrap();
+                for part in parts {
+                    let (own, others) = queries.split_at(part.queries * head_dim);
+                    let (to, rest) = out.split_at_mut(part.queries * head_dim);
+                    self.attend_head(part, b, (qh, num_q_heads), own, scale, to);
+                    (queries, out) = (others, rest);
+                }
             }
             Ok(())
         };
         tract_core::tract_linalg::multithread::par_chunks_mut(heads, head_len, work, run)
             .expect("no head fails");
         out
+    }
+
+    fn attend_head<T: Number>(
+        &self,
+        part: &Part<T>,
+        batch: usize,
+        (head, heads): (usize, usize),
+        queries: &[f32],
+        scale: f32,
+        out: &mut [f32],
+    ) {
+        let (_, kv_heads, len, dim) = part.keys.dim();
+        let kv_head = head / (heads / kv_heads);
+        // What even the first query does not see any more.
+        let window = self.window.filter(|_| self.causal && part.mask.is_none());
+        let gone = window.map_or(0, |w| (len + 1).saturating_sub(part.queries + w));
+        let gone = gone / GROUP * GROUP;
+        let keys = part.keys.slice(s!(batch, kv_head, gone.., ..));
+        let values = part.values.slice(s!(batch, kv_head, gone.., ..));
+        let len = len - gone;
+        let (keys, values) = (keys.as_standard_layout(), values.as_standard_layout());
+        let mask = part
+            .mask
+            .as_ref()
+            .map(|m| m.slice(s!(batch.min(m.shape()[0] - 1), head.min(m.shape()[1] - 1), .., ..)));
+        let mask = mask.as_ref().map(|m| m.as_standard_layout());
+        let sight = match &mask {
+            Some(mask) => Sight::Mask(mask.as_slice().unwrap()),
+            None if self.causal => {
+                let first = len as isize - part.queries as isize + 1;
+                window.map_or(Sight::UpTo(first), |window| Sight::Last(first, window))
+            }
+            None => Sight::All,
+        };
+        let (keys, values) = (keys.as_slice().unwrap(), values.as_slice().unwrap());
+        attend(&Head { keys, values, dim, len, scale }, queries, &sight, out);
     }
 }
 
@@ -250,7 +300,7 @@ mod tests {
         let q = Array4::from_shape_vec((b, h, sq, d), qv.clone())?;
         let k = Array4::from_shape_vec((b, h, sk, d), kv.clone())?;
         let v = Array4::from_shape_vec((b, h, sk, d), vv.clone())?;
-        let op = FlashSdpaOp { causal: false, scale: None };
+        let op = FlashSdpaOp { causal: false, window: None, scale: None };
         let got = op.flash_attention_gqa(q.view(), k.view(), v.view(), None);
         let gv: Vec<f32> = got.iter().copied().collect();
         let mut want = vec![0f32; b * h * sq * d];
@@ -299,12 +349,53 @@ mod tests {
             if k <= sk - sq + q { 0. } else { f32::NEG_INFINITY }
         });
         let run = |causal: bool, mask: Option<ArrayView4<f32>>| {
-            let op = FlashSdpaOp { causal, scale: None };
+            let op = FlashSdpaOp { causal, window: None, scale: None };
             op.flash_attention_gqa(q.view(), k.view(), v.view(), mask)
         };
         let (causal, masked) = (run(true, None), run(false, Some(mask.view())));
         let (causal, masked) = (causal.into_dyn().into_tensor(), masked.into_dyn().into_tensor());
         causal.close_enough(&masked, Approximation::Close)
+    }
+
+    /// A window is the mask it stands for, and what a query reads is the same to the last bit
+    /// whether it comes alone, long after the start, or with others.
+    #[test]
+    fn a_window_is_the_mask_it_stands_for() -> TractResult<()> {
+        let (hq, hkv, sq, sk, d) = (4, 2, 90, 400, 40);
+        let q = Array4::from_shape_vec((1, hq, sq, d), rng(hq * sq * d, 7))?;
+        let k = Array4::from_shape_vec((1, hkv, sk, d), rng(hkv * sk * d, 8))?;
+        let v = Array4::from_shape_vec((1, hkv, sk, d), rng(hkv * sk * d, 9))?;
+        for window in [1, 30, 64, 100, 399, 400, 1000] {
+            let mask = Array4::from_shape_fn((1, 1, sq, sk), |(_, _, q, k)| {
+                let at = sk - sq + q;
+                if k <= at && k + window > at { 0. } else { f32::NEG_INFINITY }
+            });
+            let op = FlashSdpaOp { causal: true, window: Some(window), scale: None };
+            let together = op.flash_attention_gqa(q.view(), k.view(), v.view(), None);
+            let op_with = FlashSdpaOp { causal: false, window: None, scale: None };
+            let masked =
+                op_with.flash_attention_gqa(q.view(), k.view(), v.view(), Some(mask.view()));
+            let masked = masked.into_dyn().into_tensor();
+            together
+                .clone()
+                .into_dyn()
+                .into_tensor()
+                .close_enough(&masked, Approximation::Close)?;
+            for (from, to) in [(0, 1), (1, 40), (40, 89), (89, 90)] {
+                let upto = sk - sq + to;
+                let alone = op.flash_attention_gqa(
+                    q.slice(s!(.., .., from..to, ..)),
+                    k.slice(s!(.., .., ..upto, ..)),
+                    v.slice(s!(.., .., ..upto, ..)),
+                    None,
+                );
+                ensure!(
+                    alone == together.slice(s!(.., .., from..to, ..)),
+                    "{window}: {from}..{to}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -316,7 +407,7 @@ mod tests {
         let q = Tensor::from_shape(&[b, hq, sq, d], &qv)?;
         let k = Tensor::from_shape(&[b, hkv, sk, d], &kv)?;
         let v = Tensor::from_shape(&[b, hkv, sk, d], &vv)?;
-        let op = FlashSdpaOp { causal: true, scale: None };
+        let op = FlashSdpaOp { causal: true, window: None, scale: None };
         let f32_out = op
             .eval(
                 &EvalContext::out_of_plan(),

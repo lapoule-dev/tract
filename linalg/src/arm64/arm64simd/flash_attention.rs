@@ -7,6 +7,7 @@ use crate::frame::attention::vector::Vector;
 use crate::frame::attention::{Head, Sight};
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
+use tract_data::prelude::f16;
 
 #[cfg(target_arch = "aarch64")]
 #[derive(Clone, Copy)]
@@ -19,6 +20,22 @@ impl Vector for Neon {
     #[inline(always)]
     unsafe fn load(from: *const f32) -> Self {
         unsafe { Neon(vld1q_f32(from)) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_half(from: *const f16) -> Self {
+        // In every processor of 64 bits, but its intrinsic asks for the arithmetic in 16 bits.
+        unsafe {
+            let wide: float32x4_t;
+            std::arch::asm!(
+                "ldr {x:d}, [{from}]",
+                "fcvtl {x:v}.4s, {x:v}.4h",
+                from = in(reg) from,
+                x = out(vreg) wide,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+            Neon(wide)
+        }
     }
 
     #[inline(always)]
@@ -53,7 +70,7 @@ impl Vector for Neon {
 
     #[inline(always)]
     unsafe fn sum(self) -> f32 {
-        unsafe { vaddvq_f32(self.0) }
+        unsafe { vaddv_f32(vadd_f32(vget_low_f32(self.0), vget_high_f32(self.0))) }
     }
 
     #[inline(always)]
@@ -81,11 +98,23 @@ impl Vector for Neon {
 /// # Safety
 /// None beyond NEON, which every aarch64 host has.
 #[cfg(target_arch = "aarch64")]
-unsafe fn attention_neon_f32(head: &Head, queries: &[f32], sight: &Sight, out: &mut [f32]) {
+unsafe fn attention_neon_f32(head: &Head<f32>, queries: &[f32], sight: &Sight, out: &mut [f32]) {
     // SAFETY: the caller vouches for the instructions.
-    unsafe { attend_with::<Neon>(head, queries, sight, out) }
+    unsafe { attend_with::<Neon, _>(head, queries, sight, out) }
 }
 
-bail_stub!(aarch64; unsafe fn attention_neon_f32(&Head, &[f32], &Sight, &mut [f32]));
+bail_stub!(aarch64; unsafe fn attention_neon_f32(&Head<f32>, &[f32], &Sight, &mut [f32]));
 
 submit_routine!(aarch64; AttentionF32, Attention, "arm64simd_attention_f32", attention_neon_f32);
+
+/// # Safety
+/// None beyond NEON, which every aarch64 host has.
+#[cfg(target_arch = "aarch64")]
+unsafe fn attention_neon_f16(head: &Head<f16>, queries: &[f32], sight: &Sight, out: &mut [f32]) {
+    // SAFETY: the caller vouches for the instructions.
+    unsafe { attend_with::<Neon, _>(head, queries, sight, out) }
+}
+
+bail_stub!(aarch64; unsafe fn attention_neon_f16(&Head<f16>, &[f32], &Sight, &mut [f32]));
+
+submit_routine!(aarch64; AttentionF16, Attention, "arm64simd_attention_f16", attention_neon_f16);
