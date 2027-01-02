@@ -13,8 +13,8 @@ use crate::ops::cast::cast;
 use crate::ops::cnn::PaddingSpec::*;
 use crate::ops::cnn::Patch;
 use crate::ops::cnn::conv::block_quant::{BlockQuantIntoShape, SplitGroupBlockQuant};
-use crate::ops::cnn::conv::lazy_im2col::LazyIm2Col;
 use crate::ops::cnn::conv::lazy_im2col::LazyIm2colParams;
+use crate::ops::cnn::conv::lazy_im2col::{LazyIm2Col, LazyIm2ColSum};
 use crate::ops::cnn::wire_reshape_bias_for_bin;
 use crate::ops::einsum::EinSum;
 use crate::ops::math::{Add, Div, Mul, Sub};
@@ -42,6 +42,12 @@ use tract_linalg::pack::{PackedFormat, PackedI8K4};
 /// see [`Conv::reads_input_as_a`].
 const MIN_POINTS_AS_M: i64 = 16;
 const MIN_CHANNELS_AS_N: usize = 4;
+
+/// The plain format which panels of `format` are written in, or made from.
+fn plain_format(format: &dyn MMMInputFormat) -> Option<PackedFormat> {
+    let plain = format.downcast_ref::<PackedFormat>().cloned();
+    plain.or_else(|| format.plain_source().map(|from| from.plain))
+}
 
 /// Convolution of `input` by `kernel`, plus `bias`. Quantized convolutions take six more
 /// inputs: the zero points and scales of the input, the kernel and the output.
@@ -234,8 +240,8 @@ impl Conv {
         let a_fact = model.outlet_fact(kernel)?.clone();
         let b_fact = model.outlet_fact(x)?.clone();
 
-        let (_geo, m, k, n) = self.compute_geo(&b_fact)?;
-        let (mmm, packing) = self.choose_impl(&b_fact, &a_fact, m, k, &n)?;
+        let (geo, m, k, n) = self.compute_geo(&b_fact)?;
+        let (mmm, packing) = self.choose_impl(&b_fact, &a_fact, m, k, &n, None)?;
         let output_shape = self.pool_spec.output_shape(&b_fact.shape)?;
 
         let k0_fact = model.outlet_fact(k0)?;
@@ -268,18 +274,24 @@ impl Conv {
 
         let abc_scale = qmm::combine_scales(model, name, k_scale, x_scale, y_scale)?;
 
-        let im2col = model.wire_node(
-            format!("{name}.im2col"),
-            Im2Col::new(
-                self.pool_spec.clone(),
-                self.group,
-                k,
-                &b_fact.shape,
-                mmm.clone(),
-                packing,
-            )?,
-            &[x, x0],
-        )?[0];
+        let lazy = self.quant_lazy_im2col(&b_fact, &geo, &*mmm.packings()[packing].1)?;
+        let im2col = if let Some(LazyIm2ColSum { im2col, .. }) = &lazy {
+            let fill = model.wire_node(format!("{name}.fill"), cast(i8::datum_type()), &[x0])?[0];
+            model.wire_node(format!("{name}.lazyIm2col"), im2col.clone(), &[x, fill])?[0]
+        } else {
+            model.wire_node(
+                format!("{name}.im2col"),
+                Im2Col::new(
+                    self.pool_spec.clone(),
+                    self.group,
+                    k,
+                    &b_fact.shape,
+                    mmm.clone(),
+                    packing,
+                )?,
+                &[x, x0],
+            )?[0]
+        };
 
         let g_o_ihw = self.wire_kernel_as_g_o_ihw(model, name, kernel)?;
         let kernel_dt = model.outlet_fact(g_o_ihw[0])?.datum_type;
@@ -306,16 +318,18 @@ impl Conv {
             &sum_ker_n_g_c,
         )?;
 
-        ensure!(
-            mmm.packings()[packing].1.downcast_ref::<PackedFormat>().is_some()
-                || mmm.packings()[packing].1.downcast_ref::<PackedI8K4>().is_some(),
-            "Im2Col/QSumB support PackedFormat or PackedI8K4 activation packings"
-        );
-        let mut sum_x = model.wire_node(
-            format!("{name}.sum_x"),
-            super::QSumB { dt: b_fact.datum_type, n, r: mmm.nr(), k },
-            &[im2col],
-        )?;
+        let mut sum_x = if let Some(sum) = lazy {
+            let inputs = model.node(im2col.node).inputs.clone();
+            model.wire_node(format!("{name}.sum_x"), sum, &inputs)?
+        } else {
+            ensure!(
+                mmm.packings()[packing].1.downcast_ref::<PackedFormat>().is_some()
+                    || mmm.packings()[packing].1.downcast_ref::<PackedI8K4>().is_some(),
+                "Im2Col/QSumB support PackedFormat or PackedI8K4 activation packings"
+            );
+            let op = super::QSumB { dt: b_fact.datum_type, n, r: mmm.nr(), k };
+            model.wire_node(format!("{name}.sum_x"), op, &[im2col])?
+        };
         // sum_b is N,G,HW. make it N,HW,G,C or N,G,C,HW
         sum_x = model.wire_node(format!("{name}.add_c"), AxisOp::Add(2), &sum_x)?;
         if self.pool_spec.data_format.c_is_last() {
@@ -393,7 +407,7 @@ impl Conv {
         let c_dt = crate::ops::matmul::output_type(x_fact.datum_type);
 
         let (_, m, k, n) = self.compute_geo(&x_fact)?;
-        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n)?;
+        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n, None)?;
         let geo_output_shape = self.pool_spec.output_shape(&x_fact.shape)?;
         let (mmm_output_shape, c_axis, h_axis) = self.mmm_output_shape(&geo_output_shape)?;
 
@@ -507,9 +521,9 @@ impl Conv {
         let (geo, m, k, n) = self.compute_geo(&x_fact)?;
         let input_as_a = self.reads_input_as_a(&x_fact, &w_fact, m, &n);
         let (mmm, packing) = if input_as_a {
-            self.choose_impl(&x_fact, &w_fact, n.to_usize()?, k, &m.to_dim())?
+            self.choose_impl(&x_fact, &w_fact, n.to_usize()?, k, &m.to_dim(), Some(true))?
         } else {
-            self.choose_impl(&x_fact, &w_fact, m, k, &n)?
+            self.choose_impl(&x_fact, &w_fact, m, k, &n, Some(false))?
         };
         let (a_format, b_format) = &mmm.packings()[packing];
         let input_format = if input_as_a { a_format } else { b_format }.clone();
@@ -560,52 +574,12 @@ impl Conv {
                 .into_owned();
         }
         let c_dt = crate::ops::matmul::output_type(x_fact.datum_type);
-        let c_stride = input_shape.c_stride();
-        let size_of_b = x_fact.datum_type.size_of() as isize;
-        let n_byte_offsets: Vec<isize> =
-            geo.patch.centers_offsets().into_iter().map(|x| x * size_of_b).collect();
-        // For grouped convs, k offsets cover one group's input slice (ci_per_group channels);
-        // each group reads from a different base offset (group_stride_bytes apart).
-        let ci_per_group = self.input_channels() / self.group;
-        let k_byte_offsets: Vec<isize> = (0..ci_per_group)
-            .flat_map(|ici| {
-                geo.patch
-                    .standard_layout_data_field
-                    .iter()
-                    .map(move |x| (x + (ici * c_stride) as isize) * size_of_b)
-            })
-            .collect();
-        let group_stride_bytes = (ci_per_group * c_stride) as isize * size_of_b;
         let (mmm_output_shape, c_axis, h_axis) = self.mmm_output_shape(&geo.output_shape)?;
-        let packer = input_format
-            .downcast_ref::<PackedFormat>()
-            .with_context(|| {
-                format_err!("Quand Im2Col expects regular packed format, got {input_format:?}")
-            })?
-            .clone();
         let axis_tap_masks = axis_tap_masks.unwrap_or_default();
-        let all = u64::MAX >> (64 - taps.clamp(1, 64));
-        let axis_interior = axis_tap_masks
-            .iter()
-            .map(|axis| {
-                let start = axis.iter().position(|m| *m == all).unwrap_or(axis.len());
-                let end = axis.iter().rposition(|m| *m == all).map_or(start, |e| e + 1);
-                start..end.max(start)
-            })
-            .collect();
-        let params = LazyIm2colParams {
-            packer,
-            n_byte_offsets,
-            k_byte_offsets,
-            taps,
-            axis_tap_masks,
-            axis_interior,
-        };
-        let x = model.wire_node(
-            format!("{name}.lazyIm2col"),
-            LazyIm2Col { params: Arc::new(params), group: self.group, group_stride_bytes },
-            &[x],
-        )?[0];
+        let c_stride = input_shape.c_stride();
+        let op =
+            self.lazy_im2col(&geo, *c_stride, x_fact.datum_type, input_format, axis_tap_masks)?;
+        let x = model.wire_node(format!("{name}.lazyIm2col"), op, &[x])?[0];
 
         let kernel = self.wire_kernel_as_g_o_ihw(model, name, kernel)?[0];
         let wire = self.wire_mm_weights_bias(
@@ -627,6 +601,77 @@ impl Conv {
         let wire = self.wire_remove_group(model, name, &wire, &mmm_output_shape, c_axis)?;
         let wire = self.wire_rm_n_if_needed(model, name, &wire)?;
         Self::wire_geo_reshape(model, name, &wire, &geo.output_shape)
+    }
+
+    /// The lazy im2col over `geo`. `axis_tap_masks` is empty if no tap is out of the input.
+    fn lazy_im2col(
+        &self,
+        geo: &ConcretePoolGeometry,
+        c_stride: usize,
+        dt: DatumType,
+        format: Box<dyn MMMInputFormat>,
+        axis_tap_masks: Vec<Vec<u64>>,
+    ) -> TractResult<LazyIm2Col> {
+        let size_of_b = dt.size_of() as isize;
+        let taps = geo.patch.standard_layout_data_field.len();
+        let n_byte_offsets: Vec<isize> =
+            geo.patch.centers_offsets().into_iter().map(|x| x * size_of_b).collect();
+        // For grouped convs, k offsets cover one group's input slice (ci_per_group channels);
+        // each group reads from a different base offset (group_stride_bytes apart).
+        let ci_per_group = self.input_channels() / self.group;
+        let k_byte_offsets: Vec<isize> = (0..ci_per_group)
+            .flat_map(|ici| {
+                geo.patch
+                    .standard_layout_data_field
+                    .iter()
+                    .map(move |x| (x + (ici * c_stride) as isize) * size_of_b)
+            })
+            .collect();
+        let group_stride_bytes = (ci_per_group * c_stride) as isize * size_of_b;
+        let packer =
+            plain_format(&*format).with_context(|| format!("Im2Col can not write {format:?}"))?;
+        let all = u64::MAX >> (64 - taps.clamp(1, 64));
+        let axis_interior = axis_tap_masks
+            .iter()
+            .map(|axis| {
+                let start = axis.iter().position(|m| *m == all).unwrap_or(axis.len());
+                let end = axis.iter().rposition(|m| *m == all).map_or(start, |e| e + 1);
+                start..end.max(start)
+            })
+            .collect();
+        let params = LazyIm2colParams {
+            packer,
+            format,
+            n_byte_offsets,
+            k_byte_offsets,
+            taps,
+            axis_tap_masks,
+            axis_interior,
+        };
+        Ok(LazyIm2Col { params: Arc::new(params), group: self.group, group_stride_bytes })
+    }
+
+    /// The lazy im2col of a quantized input, the taps out of it reading as its zero point, if its
+    /// panels can be gathered this way.
+    fn quant_lazy_im2col(
+        &self,
+        x: &TypedFact,
+        geo: &PoolGeometry,
+        format: &dyn MMMInputFormat,
+    ) -> TractResult<Option<LazyIm2ColSum>> {
+        let is_depthwise = self.group > 1 && self.group == self.input_channels();
+        rule_if!(!is_depthwise && !self.pool_spec.data_format.c_is_last());
+        rule_if!(self.pool_spec.kernel_shape.iter().product::<usize>() <= 64 && format.r() <= 64);
+        rule_if!(x.datum_type == i8::datum_type() && plain_format(format).is_some());
+        rule_if_some!(shape = x.shape.as_concrete());
+        let input_shape: DataShape = self.pool_spec.data_format.shape(shape.into())?;
+        rule_if!(input_shape.n().is_none_or(|n| *n == 1));
+        let geo = geo.to_concrete(shape)?;
+        let c_stride = *input_shape.c_stride();
+        let masks = axis_tap_masks(&geo.patch);
+        let im2col =
+            self.lazy_im2col(&geo, c_stride, x.datum_type, dyn_clone::clone_box(format), masks)?;
+        Ok(Some(LazyIm2ColSum { im2col, plane: c_stride }))
     }
 
     /// Whether a lazy im2col is better used as the A operand, the weights as B: when the kernels
@@ -660,6 +705,8 @@ impl Conv {
         Ok((geo, m, k, n))
     }
 
+    /// The kernel and the packing. `gathered` says that a lazy im2col writes the input, as A or not,
+    /// which can do so in a format made from plain panels.
     fn choose_impl(
         &self,
         input_fact: &TypedFact,
@@ -667,6 +714,7 @@ impl Conv {
         m: usize,
         k: usize,
         n: &TDim,
+        gathered: Option<bool>,
     ) -> TractResult<(Box<dyn MatMatMul>, usize)> {
         let x_dt = input_fact.datum_type;
 
@@ -694,6 +742,16 @@ impl Conv {
                 .max_by_key(|(mmm, _)| mmm.mr() * mmm.nr())
                 .context("No matmul found")
         } else {
+            if let Some(as_a) = gathered {
+                let query = Query { allow_extractor: true, ..query.clone() };
+                if let Some((mmm, packing, None)) = tract_linalg::MmmDispatch::native().pick(&query)
+                {
+                    let (a, b) = &mmm.packings()[packing];
+                    if plain_format(if as_a { &**a } else { &**b }).is_some() {
+                        return Ok((mmm, packing));
+                    }
+                }
+            }
             let (mmm, packing, _) =
                 tract_linalg::MmmDispatch::native().pick(&query).context("No matmul found")?;
             Ok((mmm, packing))
@@ -943,6 +1001,21 @@ impl Conv {
             return Ok(None);
         };
         Ok(Some(super::WinogradF16Conv { plan: Arc::new(plan), geo, co }))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn winograd_f32(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        rule_if_some!(op = super::winograd_f32::WinogradF32Conv::of(self, model, node)?);
+        TypedModelPatch::replace_single_op(model, node, &node.inputs[..1], op).map(Some)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn winograd_f32(&self, _: &TypedModel, _: &TypedNode) -> TractResult<Option<TypedModelPatch>> {
+        Ok(None)
     }
 
     /// Eligibility for the direct register-blocked conv (see `blocked.rs`):
@@ -1582,6 +1655,8 @@ impl TypedOp for Conv {
                 patch.shunt_outside(model, OutletId::new(node.id, 0), wire)?;
                 patch.obliterate(node.id)?;
                 Ok(Some(patch))
+            } else if let Some(patch) = self.winograd_f32(model, node)? {
+                Ok(Some(patch))
             } else if let Some(op) = self.try_blocked_conv(input_fact) {
                 // Direct register-blocked conv for the small-ocg NCHW kw=1 class;
                 // beats lazy im2col by avoiding the gather + wasted M-tile matmul.
@@ -1990,6 +2065,21 @@ mod test {
         Ok(())
     }
 
+    #[test]
+    fn quantized_conv_gathers_lazily() -> TractResult<()> {
+        for (input, oc, kernel, stride, group) in [
+            ((3, 40, 41), 5, 3, 1, 1),
+            ((7, 29, 30), 33, 3, 2, 1),
+            ((3, 30, 30), 8, 7, 2, 1),
+            ((6, 9, 9), 8, 3, 1, 2),
+            ((300, 5, 5), 4, 3, 1, 1),
+        ] {
+            let model = check_quantized(input, oc, kernel, stride, group)?;
+            ensure!(model.nodes().iter().any(|n| n.op_is::<LazyIm2Col>()));
+        }
+        Ok(())
+    }
+
     /// A padded NCHW conv run by lazy im2col matches a naive convolution, border panels and
     /// row-straddling panels included. `unpadded` asserts it reads its input without a Pad,
     /// which holds for maps wide enough that border panels stay rare at any panel width.
@@ -2097,6 +2187,26 @@ mod test {
         Ok(())
     }
 
+    /// More values of k than are converted at once, by a kernel that does not read plain panels
+    /// where there is one.
+    #[test]
+    fn lazy_im2col_converts_block_by_block() -> TractResult<()> {
+        let one = tvec![1, 1];
+        let pad1 = crate::ops::cnn::PaddingSpec::Explicit(one.clone(), one.clone());
+        check_padded_lazy(false, false, (40, 12, 128), 32, (3, 3), pad1, 1, 1, 1)?;
+        let input = filled(&[1, 40, 12, 128], |i| i as f32);
+        let kernel = filled(&[32, 40, 3, 3], |i| i as f32);
+        let steps = Some(one);
+        let shape = tvec![3, 3];
+        let (model, _) =
+            run_lazy(NCHW, &input, &kernel, Valid, steps.clone(), steps, 1, 40, 32, shape, false)?;
+        let op = model.nodes().iter().find_map(|n| n.op_as::<LazyIm2Col>()).unwrap();
+        if tract_linalg::isa::native().has(tract_linalg::isa::Isa::X86_64AmxBf16) {
+            ensure!(!op.params.format.is::<PackedFormat>());
+        }
+        Ok(())
+    }
+
     /// A stride-2 f16 conv with a 3x3 kernel gathers 16-bit panels at a 4-byte point step,
     /// exercising the strided gather and its border panels.
     #[test]
@@ -2172,7 +2282,10 @@ mod test {
         if half {
             crate::transform::get_transform("f32_to_f16")?.unwrap().transform(&mut model)?;
         }
-        let model = model.into_optimized()?;
+        // The knob, as what it turns off, is only there on x86-64.
+        let off = cfg!(target_arch = "x86_64").then_some(("TRACT_DISABLE_WINOGRAD_F32", "true"));
+        let scope = tract_data::knobs::KnobScope::new(off)?;
+        let model = scope.enter(|| model.into_optimized())?;
         let input = if half { input.cast_to::<f16>()?.into_owned() } else { input.clone() };
         let out = model.clone().into_runnable()?.run(tvec!(input.into_tvalue()))?;
         Ok((model, out[0].cast_to::<f32>()?.into_owned()))
