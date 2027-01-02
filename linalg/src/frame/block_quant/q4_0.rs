@@ -407,7 +407,7 @@ impl<const QK: usize> BlockQuant for BaseQ4_0<QK> {
         let row_bytes = blocks_for_k * self.block_bytes();
         let panel_bytes = row_bytes * r;
         let mut blob =
-            unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * panels, 128)?) };
+            unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * panels, 128)?) };
         let mut writer = NibbleWriter::for_slice(&mut blob);
         let order = zipped_order(r, zip);
         let mut scales = vec![f16::zero(); r];
@@ -449,7 +449,8 @@ impl<const QK: usize> BlockQuant for BaseQ4_0<QK> {
                     r,
                     zip,
                     scales_at_end,
-                    by_groups: false,
+                    group: 0,
+                    one_scale: false,
                 }),
                 mn: m.to_dim(),
                 k,

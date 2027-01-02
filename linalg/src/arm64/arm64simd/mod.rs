@@ -13,6 +13,7 @@ mod max;
 mod min;
 mod panel_extract;
 mod q40_dot;
+mod q40_i8mm;
 mod rms_norm;
 mod silu;
 mod silu_fused;

@@ -19,8 +19,8 @@ fn row_bytes(bq: &dyn BlockQuant, k: usize) -> usize {
 }
 
 /// The block-quant formats packed in ggml block order by this module.
-pub fn ggml_formats() -> [&'static dyn BlockQuant; 5] {
-    [&Q8_0, &Q4_K, &Q5_K, &Q6_K, &IQ2_S]
+pub fn ggml_formats() -> [&'static dyn BlockQuant; 6] {
+    [&Q8_0, &Q4_1, &Q4_K, &Q5_K, &Q6_K, &IQ2_S]
 }
 
 /// One portable extractor per ggml format onto every packing a native f32 or f16 kernel in
@@ -49,13 +49,14 @@ pub fn ggml_extractors(
         .cartesian_product(ggml_formats())
         .filter(|(to, bq)| {
             !declared.iter().any(|pe| {
-                pe.to == **to && pe.from.precursor() == WeightType::BlockQuant(clone_box(*bq))
+                (*pe.to).dyn_eq(*to)
+                    && pe.from.precursor() == WeightType::BlockQuant(clone_box(*bq))
             })
         })
         .map(|(to, bq)| PanelExtractor {
             name: format!("{bq}_to_{to:?}"),
             from: Box::new(PackedBlockQuantFormat::new(bq, to.r, 0, false)),
-            to: to.clone(),
+            to: Box::new(to.clone()),
             kernel: PanelExtractKernel::BlockQuant,
             built: true,
             isa: crate::isa::IsaReq::ANY,
@@ -84,7 +85,7 @@ pub(super) fn pack(
     };
     let panel_bytes = row_bytes * r;
     let mut blob =
-        unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * m.div_ceil(r), 128)?) };
+        unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * m.div_ceil(r), 128)?) };
     blob[..input.len()].copy_from_slice(input);
     blob[input.len()..].fill(0);
     Ok(EagerPackedInput {
@@ -393,6 +394,11 @@ mod tests {
     }
 
     #[test]
+    fn q4_1_pack_then_extract() -> TractResult<()> {
+        pack_then_extract(&Q4_1)
+    }
+
+    #[test]
     fn q8_0_pack_then_extract() -> TractResult<()> {
         pack_then_extract(&Q8_0)
     }
@@ -437,7 +443,7 @@ mod tests {
         let Some(shadowed) = portable.first() else { return };
         let declared = PanelExtractor {
             name: "dedicated".into(),
-            from: Box::new(PackedBlockQuantFormat::new(&Q8_0, shadowed.to.r, 16, true)),
+            from: Box::new(PackedBlockQuantFormat::new(&Q8_0, shadowed.to.r(), 16, true)),
             to: shadowed.to.clone(),
             kernel: PanelExtractKernel::Native(dedicated),
             built: true,
