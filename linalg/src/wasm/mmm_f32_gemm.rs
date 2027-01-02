@@ -17,6 +17,7 @@ unsafe fn kernel_f32_4x4(mut pnl: *const FusedKerSpec<f32>) -> isize {
         while !pnl.is_null() {
             match *pnl {
                 FusedKerSpec::Done => break,
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::Clear => wasm_set!(f32x4_splat(0.0); ab0, ab1, ab2, ab3),
                 FusedKerSpec::LoadTile(_cols, rows) => wasm_load_indexed!(rows; ab0, ab1, ab2, ab3),
                 FusedKerSpec::ScalarMin(a) => {
@@ -213,6 +214,7 @@ unsafe fn kernel_f32_8x8(mut pnl: *const FusedKerSpec<f32>) -> isize {
         while !pnl.is_null() {
             match *pnl {
                 FusedKerSpec::Done => break,
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::Clear => {
                     wasm_set!(f32x4_splat(0.0); a0lo, a0hi, a1lo, a1hi, a2lo, a2hi, a3lo, a3hi, a4lo, a4hi, a5lo, a5hi, a6lo, a6hi, a7lo, a7hi)
                 }
@@ -450,6 +452,7 @@ unsafe fn kernel_f32_4x16(mut pnl: *const FusedKerSpec<f32>) -> isize {
             }
             match *pnl {
                 FusedKerSpec::Done => break,
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::Clear => acc = [f32x4_splat(0.0); MR * NV],
                 FusedKerSpec::LoadTile(_cols, rows) => {
                     let p = rows as *const v128;
