@@ -276,6 +276,10 @@ impl<K: MatMatMulKer> MatMatMul for K {
                 }
             }
         }
+        #[cfg(feature = "multithread-mm")]
+        let gathered = gather_once(self, m, n, non_linear)?;
+        #[cfg(feature = "multithread-mm")]
+        let non_linear = gathered.as_deref().unwrap_or(non_linear);
         unsafe {
             let scratch = scratch
                 .downcast_mut::<ScratchSpaceImpl<K::Acc>>()
@@ -326,6 +330,7 @@ unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
                 // re-reads is a vector.
                 PanelBytes::default(),
                 m.saturating_mul(k),
+                false,
                 |ia_start, ia_end, _, _, _| {
                     scratch.run_in_tls_scope(|scratch, tls| {
                         for ia in ia_start..ia_end {
@@ -349,6 +354,7 @@ unsafe fn run_with_scratch_space_vec<K: MatMatMulKer>(
                 // re-reads is a vector.
                 PanelBytes::default(),
                 m.saturating_mul(k),
+                false,
                 |ia_start, ia_end, _, _, _| {
                     scratch.run_in_tls_scope(|scratch, tls| {
                         for ia in ia_start..ia_end {
@@ -726,6 +732,8 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
             b: sum.b + scratch.panel_bytes.b,
         });
         #[cfg(feature = "multithread-mm")]
+        let by_rows = passes.iter().all(|(_, specs)| stores_by_rows(specs));
+        #[cfg(feature = "multithread-mm")]
         let chunk = |ia_start, ia_end, ib_start, ib_end, concurrency| {
             run_passes(ker, ia_start..ia_end, ib_start..ib_end, concurrency, passes)
         };
@@ -740,6 +748,7 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
                 ker.nr(),
                 panel,
                 matmat_gate_macs(m, n, k),
+                by_rows,
                 chunk,
             ),
             #[cfg(feature = "multithread-mm")]
@@ -751,6 +760,7 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
                 ker.nr(),
                 panel,
                 matmat_gate_macs(m, n, k),
+                by_rows,
                 chunk,
             ),
         }
@@ -921,6 +931,125 @@ fn matmat_gate_macs(m: usize, n: usize, k: usize) -> usize {
     m.saturating_mul(n).saturating_mul(k) / MATMAT_GATE_RATIO
 }
 
+/// The chunk grid a product runs on over `nth` threads, or None if it is too small for more than one.
+#[cfg(feature = "multithread-mm")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_grid(
+    n_panels_m: usize,
+    n_panels_n: usize,
+    mr: usize,
+    nr: usize,
+    panel: PanelBytes,
+    macs: usize,
+    by_rows: bool,
+    nth: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    if nth <= 1
+        || (n_panels_m * n_panels_n < crate::multithread::current_threading_panel_threshold()
+            && macs < crate::multithread::current_threading_mac_threshold())
+    {
+        return None;
+    }
+    let cpt = chunks_per_thread(packed_operand_bytes(n_panels_m, n_panels_n, panel));
+    let (nchunks_m, nchunks_n, dr_m, dr_n) = chunk_grid(n_panels_m, n_panels_n, mr, nr, nth, cpt);
+    if by_rows && nchunks_n > 1 && n_panels_m >= nth {
+        // Whole rows of C to each thread: the ops around cut their tensors that way, and lines
+        // that move between the caches of the cores cost more than reading B again.
+        let dr_m = n_panels_m.div_ceil((nchunks_m * nchunks_n).min(n_panels_m));
+        return Some((n_panels_m.div_ceil(dr_m), 1, dr_m, n_panels_n));
+    }
+    Some((nchunks_m, nchunks_n, dr_m, dr_n))
+}
+
+/// Whether C is contiguous along its rows, wherever the product writes it.
+#[cfg(feature = "multithread-mm")]
+fn stores_by_rows(specs: &[FusedSpec]) -> bool {
+    let mut stores = specs.iter().filter_map(|spec| match spec {
+        FusedSpec::Store(store) => Some(store.col_byte_stride == store.item_size as isize),
+        _ => None,
+    });
+    stores.next().is_some_and(|first| first && stores.all(|other| other))
+}
+
+/// The specs of a product with the panels it makes on demand made beforehand, across the threads,
+/// if several chunks of the grid would make the same ones, and if they hold in the caches.
+#[cfg(feature = "multithread-mm")]
+fn gather_once<'t, K: MatMatMulKer>(
+    ker: &K,
+    m: usize,
+    n: usize,
+    specs: &[FusedSpec<'t>],
+) -> TractResult<Option<TVec<FusedSpec<'t>>>> {
+    let Some(FusedSpec::AddMatMul { a, b, packing }) = specs.first() else { return Ok(None) };
+    let on_demand = |value: &AsInputValue| value.scratch_panel_buffer_layout().is_some();
+    if (!on_demand(a) && !on_demand(b)) || m == 0 || n == 0 {
+        return Ok(None);
+    }
+    let nth = crate::multithread::current_executor_threads();
+    let (mr, nr, k) = (ker.mr(), ker.nr(), a.k());
+    let panel = PanelBytes::new(ker, &**a, &**b, k);
+    let macs = matmat_gate_macs(m, n, k);
+    let grid = dispatch_grid(
+        m.divceil(mr),
+        n.divceil(nr),
+        mr,
+        nr,
+        panel,
+        macs,
+        stores_by_rows(specs),
+        nth,
+    );
+    let Some((nchunks_m, nchunks_n, ..)) = grid else { return Ok(None) };
+    let limit = nth * crate::cache::cache_info().l2;
+    let gather = |value: &AsInputValue<'t>, times: usize| {
+        if times > 1 && on_demand(value) { gather_panels(&**value, limit) } else { Ok(None) }
+    };
+    let (new_a, new_b) = (gather(a, nchunks_n)?, gather(b, nchunks_m)?);
+    if new_a.is_none() && new_b.is_none() {
+        return Ok(None);
+    }
+    let or = |new: Option<EagerPackedInput>, old: &AsInputValue<'t>| {
+        new.map_or_else(|| old.clone(), |new| AsInputValue::Owned(Box::new(new)))
+    };
+    let mut specs: TVec<_> = specs.into();
+    specs[0] = FusedSpec::AddMatMul { a: or(new_a, a), b: or(new_b, b), packing: *packing };
+    Ok(Some(specs))
+}
+
+/// All the panels of `value`, made across the threads, unless they take more than `limit` bytes or
+/// can not be cut along k.
+#[cfg(feature = "multithread-mm")]
+fn gather_panels(value: &dyn MMMInputValue, limit: usize) -> TractResult<Option<EagerPackedInput>> {
+    let (format, k, panels) = (value.format(), value.k(), value.panels_count());
+    let Some(stride) = format.k_stride_bytes() else { return Ok(None) };
+    let step = format.k_alignment();
+    let panel_bytes = k.div_ceil(step) * stride;
+    if panels * panel_bytes > limit || value.k_part(0..k).is_none() {
+        return Ok(None);
+    }
+    let k_block = K_BLOCK.next_multiple_of(step);
+    let parts = (0..k.div_ceil(k_block))
+        .map(|part| value.k_part(part * k_block..k.min((part + 1) * k_block)))
+        .collect::<Option<Vec<_>>>();
+    let Some(parts) = parts else { return Ok(None) };
+    let mut packed = unsafe { Blob::new_for_size_and_align(panels * panel_bytes, 64) };
+    let part_bytes = k_block / step * stride;
+    let jobs = packed.as_bytes_mut().chunks_mut(panel_bytes.max(1));
+    let jobs = jobs.flat_map(|panel| panel.chunks_mut(part_bytes));
+    let executor = crate::multithread::current_tract_executor();
+    crate::multithread::run_parts(&executor, jobs, |job, to| {
+        let (panel, part) = (job / parts.len(), &parts[job % parts.len()]);
+        let layout = part.scratch_panel_buffer_layout().unwrap_or(std::alloc::Layout::new::<()>());
+        let mut buffer = unsafe { Blob::new_for_size_and_align(layout.size(), layout.align()) };
+        let from = part.panel_bytes(panel, Some(buffer.as_mut_ptr()))?;
+        unsafe { std::ptr::copy_nonoverlapping(from, to.as_mut_ptr(), to.len()) };
+        Ok(())
+    })?;
+    let fact =
+        PackedExoticFact { format: dyn_clone::clone_box(format), mn: value.mn().to_dim(), k };
+    Ok(Some(EagerPackedInput { fact, packed: packed.into(), panel_bytes, mn: value.mn() }))
+}
+
 /// Dispatch the `m_panels × n_panels` panel grid across the rayon path, split into
 /// the 2D chunk grid [`chunk_grid`] picks. Grids below both
 /// [`crate::multithread::current_threading_panel_threshold`] panels and
@@ -953,6 +1082,7 @@ unsafe fn chunked_dispatch_rayon<F>(
     nr: usize,
     panel: PanelBytes,
     macs: usize,
+    by_rows: bool,
     run_chunk: F,
 ) -> TractResult<()>
 where
@@ -961,18 +1091,14 @@ where
     if n_panels_m == 0 || n_panels_n == 0 {
         return Ok(());
     }
-    if pool.is_some_and(|p| p.current_num_threads() <= 1)
-        || (n_panels_m * n_panels_n < crate::multithread::current_threading_panel_threshold()
-            && macs < crate::multithread::current_threading_mac_threshold())
-    {
+    let nth = pool.map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
+    let grid = dispatch_grid(n_panels_m, n_panels_n, mr, nr, panel, macs, by_rows, nth);
+    let Some((nchunks_m, nchunks_n, dr_m, dr_n)) = grid else {
         // A one-thread pool, or below the threading threshold: run the whole
         // grid as a single chunk on the calling thread. Closure handles its own TLS scope.
         return run_chunk(0, n_panels_m, 0, n_panels_n, 1);
-    }
+    };
     let executor = pool.map_or(Executor::RayonGlobal, |p| Executor::MultiThread(p.clone()));
-    let cpt = chunks_per_thread(packed_operand_bytes(n_panels_m, n_panels_n, panel));
-    let nth = pool.map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
-    let (nchunks_m, nchunks_n, dr_m, dr_n) = chunk_grid(n_panels_m, n_panels_n, mr, nr, nth, cpt);
     let total = nchunks_m * nchunks_n;
     let concurrency = nth.min(total);
     crate::multithread::run_indexed(&executor, total, |idx| {
@@ -1010,6 +1136,7 @@ mod dispatch_tests {
                 8,
                 panels(8, 8, 1024, 4),
                 usize::MAX,
+                false,
                 |a, b, c, d, conc| {
                     assert_eq!(conc, 1);
                     calls.lock().unwrap().push((a, b, c, d, rayon::current_thread_index()));
@@ -1247,6 +1374,23 @@ mod blocked_walk_tests {
         }
     }
 
+    /// Threads get whole rows of a C stored by rows, unless there are fewer panels of them than
+    /// threads.
+    #[cfg(feature = "multithread-mm")]
+    #[test]
+    fn grid_of_a_c_stored_by_rows() {
+        let grid = |m, n, by_rows| {
+            dispatch_grid(m, n, 32, 32, panels(32, 32, 384, 1), usize::MAX, by_rows, 4)
+        };
+        for (m, n) in [(8, 12), (32, 8), (33, 40), (4, 100)] {
+            let (cm, cn, dr_m, dr_n) = grid(m, n, true).unwrap();
+            assert_eq!((cn, dr_n), (1, n));
+            assert!(cm >= 4 && (cm - 1) * dr_m < m && cm * dr_m >= m, "{cm} by {dr_m} for {m}");
+        }
+        assert_eq!(grid(3, 100, true), grid(3, 100, false));
+        assert!(grid(8, 12, false).unwrap().1 > 1);
+    }
+
     /// A GEMV under the panel gate threads once its multiply-accumulates clear
     /// the MAC threshold, and stays inline below it. 32 panels of a 64x1 kernel
     /// is a 2048-row projection.
@@ -1267,6 +1411,7 @@ mod blocked_walk_tests {
                     1,
                     PanelBytes::default(),
                     2048 * k,
+                    false,
                     |_, _, _, _, _| {
                         calls.fetch_add(1, Ordering::Relaxed);
                         Ok(())
@@ -1301,6 +1446,7 @@ mod blocked_walk_tests {
                     8,
                     panels(16, 8, k, 2),
                     macs,
+                    false,
                     |_, _, _, _, _| {
                         calls.fetch_add(1, Ordering::Relaxed);
                         Ok(())
