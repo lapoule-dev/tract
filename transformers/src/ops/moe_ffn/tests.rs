@@ -1,5 +1,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use tract_nnef::tract_core::knobs::KnobScope;
+use tract_nnef::tract_core::ops::einsum::EinSum;
 use tract_nnef::tract_core::ops::konst::Const;
 use tract_nnef::tract_core::ops::math::add;
 
@@ -803,5 +805,64 @@ fn nnef_optimized_moe_reports_export_boundary() -> TractResult<()> {
     let error =
         tract_nnef::nnef().with_tract_transformers().write_to_tar(&model, &mut vec![]).unwrap_err();
     assert!(format!("{error:#}").contains("serialize MoeFfn before CPU codegen"));
+    Ok(())
+}
+
+/// Experts are prepared on other threads, by the knobs set on this one, and run on the threads of
+/// the model.
+#[test]
+fn experts_follow_the_knobs_and_threads_of_the_model() -> TractResult<()> {
+    use tract_linalg::multithread::{Executor, multithread_tract_scope};
+
+    let mut state = 1u64;
+    let mut random = |shape: &[usize]| -> TractResult<Tensor> {
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 33) as f32 / (1u64 << 30) as f32 - 1.
+        };
+        Tensor::from_shape(shape, &Vec::from_iter((0..shape.iter().product()).map(|_| next())))
+    };
+    let mut model = TypedModel::default();
+    let x = model.add_source("x", f32::fact([40, 64]))?;
+    let wg = model.add_const("wg", random(&[16, 64])?)?;
+    let [w1, w3] = ["w1", "w3"].map(|name| add_q40_const(&mut model, name, random(&[16, 96, 64])?));
+    let down = random(&[16, 64, 96])?;
+    let w2 = add_q40_const(&mut model, "w2", down.clone())?;
+    let op =
+        MoeFfn::basic_with_layout(3, "silu", GateMode::SoftmaxTopk, true, ExpertLayout::Linear);
+    let outputs = model.wire_node("moe", op, &[x, wg, w1?, w2, w3?])?;
+    model.select_output_outlets(&outputs)?;
+
+    for integers in ["false", "true"] {
+        let knobs = KnobScope::for_prepare([("TRACT_Q40_INT8", integers)])?;
+        let mut alone = TypedModel::default();
+        let n = alone.symbols.sym("n").to_dim();
+        let x = alone.add_source("x", f32::fact([n, 96.to_dim()]))?;
+        let weights = q40_tensor(down.slice(0, 5, 6)?.into_shape(&[64, 96])?)?;
+        let weights = alone.add_const("w", weights)?;
+        let product = EinSum::new("ij,kj->ik".parse()?, f32::datum_type());
+        let output = alone.wire_node("product", product, &[x, weights])?;
+        alone.select_output_outlets(&output)?;
+        let alone = knobs.enter(|| alone.into_optimized())?;
+        let product = alone.node_by_name("product")?.op.info()?;
+
+        let model = knobs.enter(|| model.clone().into_optimized())?;
+        let op = model.nodes().iter().find_map(|n| n.op_as::<OptMoeFfn>()).unwrap();
+        let cpu::CpuExpertPlan::PerExpert(plans) = &op.experts;
+        assert_eq!(plans.len(), 16);
+        for plan in plans {
+            let kernels = |info: &[String]| {
+                Vec::from_iter(info[1..].iter().map(|line| line.replace("moe_n", "n")))
+            };
+            let expert = plan.model().node_by_name("w2_matmul")?.op.info()?;
+            assert_eq!(kernels(&expert), kernels(&product));
+        }
+
+        let plan = SimplePlan::new(model)?;
+        let x = random(&[40, 64])?.into_tvalue();
+        let one = plan.run(tvec!(x.clone()))?;
+        let four = multithread_tract_scope(Executor::multithread(4), || plan.run(tvec!(x)))?;
+        assert_eq!(one, four);
+    }
     Ok(())
 }

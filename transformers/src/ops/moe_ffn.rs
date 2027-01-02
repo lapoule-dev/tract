@@ -1007,7 +1007,7 @@ impl MoeFfn {
             // not depend on each other, but run serially they serialize
             // layers x experts optimizations into model load (768 of them for
             // a 24-layer 32-expert model, ~62s). Spread them over rayon's
-            // global pool, as FlashSdpa already does for its heads.
+            // global pool, whose threads are told the knobs set for this model.
             let build_one = |eid: usize| -> TractResult<Arc<TypedSimplePlan>> {
                 let w1_e = if w1_bq {
                     block_quant_group_tensor(&w1_tensor, eid)?
@@ -1078,9 +1078,10 @@ impl MoeFfn {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     use rayon::prelude::*;
+                    let knobs = tract_nnef::tract_core::knobs::KnobScope::current();
                     (0..num_experts)
                         .into_par_iter()
-                        .map(build_one)
+                        .map(|eid| knobs.enter(|| build_one(eid)))
                         .collect::<TractResult<Vec<_>>>()?
                 }
                 #[cfg(target_family = "wasm")]
