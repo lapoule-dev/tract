@@ -31,11 +31,10 @@ fn exp16_of_negative(x: __m512) -> __m512 {
 #[cfg(target_arch = "x86_64")]
 unsafe fn softmax_rows_f32_avx512(buf: &mut [f32], row_len: usize) {
     #[target_feature(enable = "avx512f")]
-    fn run(row: &mut [f32]) {
+    unsafe fn run(row: &mut [f32]) {
         let len = row.len();
         let p = row.as_mut_ptr();
         let lanes = |i: usize| if len - i >= 16 { !0 } else { (1u16 << (len - i)) - 1 };
-        // SAFETY: whole vectors are read below `len` only, and `lanes(i)` masks off the items past it.
         unsafe {
             let lowest = _mm512_set1_ps(f32::NEG_INFINITY);
             let mut max = lowest;
@@ -75,13 +74,12 @@ unsafe fn softmax_rows_f32_avx512(buf: &mut [f32], row_len: usize) {
             }
         }
     }
-    // SAFETY: the caller vouches for the instructions `run` is compiled for.
     buf.chunks_exact_mut(row_len).for_each(|row| unsafe { run(row) })
 }
 
 bail_stub!(x86_64; unsafe fn softmax_rows_f32_avx512(&mut [f32], usize));
 
-submit_routine!(x86_64; SOFTMAX_ROWS_F32, "x86_64_avx512_softmax_rows_f32",
+submit_routine!(x86_64; SoftmaxRowsF32, SoftmaxRows, "x86_64_avx512_softmax_rows_f32",
     softmax_rows_f32_avx512, isa(X86_64Avx512f));
 
 /// # Safety
@@ -89,13 +87,11 @@ submit_routine!(x86_64; SOFTMAX_ROWS_F32, "x86_64_avx512_softmax_rows_f32",
 #[cfg(target_arch = "x86_64")]
 unsafe fn softmax_rows_f32_fma(buf: &mut [f32], row_len: usize) {
     #[target_feature(enable = "avx2,fma")]
-    fn run(row: &mut [f32]) {
+    unsafe fn run(row: &mut [f32]) {
         let len = row.len();
         let p = row.as_mut_ptr();
         // All ones, then zeros: a mask of `n` lanes starts `n` before the zeros.
         const LANES: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
-        // SAFETY: `lanes(i)` reads 8 of the 16 `LANES`, from the 9th at most, and masks off the items
-        // past `len`; `items` holds a whole vector.
         unsafe {
             let lanes = |i: usize| {
                 _mm256_loadu_si256(LANES.as_ptr().add(8 - (len - i).min(8)) as *const __m256i)
@@ -125,13 +121,12 @@ unsafe fn softmax_rows_f32_fma(buf: &mut [f32], row_len: usize) {
             }
         }
     }
-    // SAFETY: the caller vouches for the instructions `run` is compiled for.
     buf.chunks_exact_mut(row_len).for_each(|row| unsafe { run(row) })
 }
 
 bail_stub!(x86_64; unsafe fn softmax_rows_f32_fma(&mut [f32], usize));
 
-submit_routine!(x86_64; SOFTMAX_ROWS_F32, "x86_64_fma_softmax_rows_f32",
+submit_routine!(x86_64; SoftmaxRowsF32, SoftmaxRows, "x86_64_fma_softmax_rows_f32",
     softmax_rows_f32_fma, isa(X86_64Avx2, X86_64Fma));
 
 #[cfg(all(test, target_arch = "x86_64"))]
