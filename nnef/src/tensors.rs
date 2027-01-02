@@ -5,7 +5,7 @@ use byteorder::{LE, ReadBytesExt, WriteBytesExt};
 use tract_core::internal::*;
 use tract_core::tract_linalg::block_quant::Q8_1;
 use tract_linalg::block_quant::{
-    BlockQuant, BlockQuantStorage, IQ2_S, Q2_0_T, Q4_0, Q4_K, Q5_K, Q6_K, Q8_0,
+    BlockQuant, BlockQuantStorage, IQ2_S, Q2_0_T, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q8_0,
 };
 
 const TRACT_ITEM_TYPE_VENDOR: u16 = ((b'T' as u16) << 8u16) | b'R' as u16;
@@ -378,6 +378,7 @@ pub fn tract_to_gguf_q4_0_packing(data: &mut Blob) -> TractResult<()> {
 fn read_block_quant_value(r: &mut impl Read, header: &Header) -> TractResult<Tensor> {
     let format: Box<dyn BlockQuant> = match header.item_type {
         0x2040 | 0x3040 => Box::new(Q4_0),
+        0x3041 => Box::new(Q4_1),
         0x3020 => Box::new(Q2_0_T),
         0x3080 => Box::new(Q8_0),
         0x3081 => Box::new(Q8_1),
@@ -401,7 +402,9 @@ fn read_block_quant_value(r: &mut impl Read, header: &Header) -> TractResult<Ten
         bail!("Block-quant length overflows usize: {:?}", shape);
     };
     ensure!(expected_len == header.data_size_bytes as usize);
-    let mut blob = unsafe { Blob::new_for_size_and_align(expected_len, 128) };
+    let layout = std::alloc::Layout::from_size_align(expected_len, 128)?;
+    // SAFETY: every byte is written on the next line.
+    let mut blob = unsafe { Blob::for_raw_weights(layout) };
     blob.as_bytes_mut().fill(0);
     r.read_exact(&mut blob)?;
     if header.item_type == 0x2040 {
@@ -417,6 +420,8 @@ fn read_block_quant_value(r: &mut impl Read, header: &Header) -> TractResult<Ten
 fn block_quant_item_type(format: &dyn BlockQuant) -> TractResult<u16> {
     if format.dyn_eq(&Q4_0) {
         Ok(0x3040)
+    } else if format.dyn_eq(&Q4_1) {
+        Ok(0x3041)
     } else if format.dyn_eq(&Q2_0_T) {
         Ok(0x3020)
     } else if format.dyn_eq(&Q8_0) {
@@ -551,6 +556,11 @@ mod test {
     #[test]
     fn serde_block_quant_q4_0() -> TractResult<()> {
         block_quant_round_trip(Box::new(Q4_0))
+    }
+
+    #[test]
+    fn serde_block_quant_q4_1() -> TractResult<()> {
+        block_quant_round_trip(Box::new(Q4_1))
     }
 
     #[test]
