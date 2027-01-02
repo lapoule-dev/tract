@@ -25,7 +25,6 @@ pub unsafe fn transpose_panel_32(
     if width < MIN_WIDTH || !isa.has(crate::isa::Isa::X86_64Avx2) {
         return false;
     }
-    // SAFETY: the host has the instructions of the one called, and the caller vouches for the items.
     if width > 8 && isa.has(crate::isa::Isa::X86_64Avx512f) {
         unsafe { transpose_panel_32_avx512(src, src_stride, dst, r, k_len, width) }
     } else {
@@ -34,9 +33,6 @@ pub unsafe fn transpose_panel_32(
     true
 }
 
-/// # Safety
-///
-/// As for [`transpose_panel_32`].
 #[target_feature(enable = "avx2")]
 unsafe fn transpose_panel_32_avx2(
     src: *const f32,
@@ -53,7 +49,6 @@ unsafe fn transpose_panel_32_avx2(
             // rows written later, unless it runs past the panel.
             let spill = width == r && k * r + x + (ks - 1) * r + 8 <= k_len * r;
             let rows = (width - x).min(8);
-            // SAFETY: a block of the panel, or past its rows only where `spill` found room for it.
             unsafe {
                 transpose_8x8_avx2(
                     src.offset(x as isize * src_stride).add(k),
@@ -71,10 +66,6 @@ unsafe fn transpose_panel_32_avx2(
 
 /// Transpose `rows` rows of `cols` items, both 8 at most, into `cols` rows of `rows` items, each
 /// written as `written` items, `rows` at least.
-///
-/// # Safety
-///
-/// The items read in `src`, and those written in `dst`, must be valid for it.
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn transpose_8x8_avx2(
@@ -92,7 +83,6 @@ unsafe fn transpose_8x8_avx2(
     };
     let mut v = [_mm256_setzero_ps(); 8];
     for (i, v) in v.iter_mut().enumerate().take(rows) {
-        // SAFETY: row `i` is one of `rows`, and only its `cols` items are read.
         let row = unsafe { src.offset(i as isize * src_stride) };
         *v = if cols == 8 {
             unsafe { _mm256_loadu_ps(row) }
@@ -116,7 +106,6 @@ unsafe fn transpose_8x8_avx2(
         t[i + 4] = _mm256_permute2f128_ps::<0x31>(v[i], v[i + 4]);
     }
     for (j, t) in t.iter().enumerate().take(cols) {
-        // SAFETY: row `j` is one of `cols`, and only its `written` items are written.
         let row = unsafe { dst.add(j * dst_stride) };
         if written == 8 {
             unsafe { _mm256_storeu_ps(row, *t) }
@@ -126,9 +115,6 @@ unsafe fn transpose_8x8_avx2(
     }
 }
 
-/// # Safety
-///
-/// As for [`transpose_panel_32`].
 #[target_feature(enable = "avx512f")]
 unsafe fn transpose_panel_32_avx512(
     src: *const f32,
@@ -141,7 +127,6 @@ unsafe fn transpose_panel_32_avx512(
     for k in (0..k_len).step_by(16) {
         let ks = (k_len - k).min(16);
         for x in (0..width).step_by(16) {
-            // SAFETY: `ks` by `width - x` items, or 16 by 16, of the panel.
             unsafe {
                 transpose_16x16_avx512(
                     src.offset(x as isize * src_stride).add(k),
@@ -157,10 +142,6 @@ unsafe fn transpose_panel_32_avx512(
 }
 
 /// Transpose `rows` rows of `cols` items, both 16 at most, into `cols` rows of `rows` items.
-///
-/// # Safety
-///
-/// The items read in `src`, and those written in `dst`, must be valid for it.
 #[inline]
 #[target_feature(enable = "avx512f")]
 unsafe fn transpose_16x16_avx512(
@@ -175,7 +156,6 @@ unsafe fn transpose_16x16_avx512(
     let store = ((1u32 << rows) - 1) as __mmask16;
     let mut v = [_mm512_setzero_ps(); 16];
     for (i, v) in v.iter_mut().enumerate().take(rows) {
-        // SAFETY: row `i` is one of `rows`, and only its `cols` items are read.
         *v = unsafe { _mm512_maskz_loadu_ps(load, src.offset(i as isize * src_stride)) };
     }
     let mut t = v;
@@ -202,7 +182,6 @@ unsafe fn transpose_16x16_avx512(
         v[i + 12] = _mm512_shuffle_f32x4::<0xdd>(t[i + 4], t[i + 12]);
     }
     for (j, v) in v.iter().enumerate().take(cols) {
-        // SAFETY: row `j` is one of `cols`, and only its `rows` items are written.
         unsafe { _mm512_mask_storeu_ps(dst.add(j * dst_stride), store, *v) };
     }
 }
@@ -221,7 +200,6 @@ mod tests {
                     let stride = k_len + 3;
                     let src: Vec<f32> = (0..stride * width).map(|i| i as f32).collect();
                     let mut dst = vec![-1f32; r * k_len + 16];
-                    // SAFETY: both hold the whole panel, and `check` is given what this host runs.
                     unsafe {
                         transpose(src.as_ptr(), stride as isize, dst.as_mut_ptr(), r, k_len, width)
                     };
@@ -239,7 +217,6 @@ mod tests {
     #[test]
     fn avx2_transposes_the_panel_and_nothing_else() {
         if crate::isa::native().has(crate::isa::Isa::X86_64Avx2) {
-            // SAFETY: `check` vouches for the items, and the test above for the instructions.
             check(|a, b, c, d, e, f| unsafe { transpose_panel_32_avx2(a, b, c, d, e, f) });
         }
     }
@@ -247,7 +224,6 @@ mod tests {
     #[test]
     fn avx512_transposes_the_panel_and_nothing_else() {
         if crate::isa::native().has(crate::isa::Isa::X86_64Avx512f) {
-            // SAFETY: `check` vouches for the items, and the test above for the instructions.
             check(|a, b, c, d, e, f| unsafe { transpose_panel_32_avx512(a, b, c, d, e, f) });
         }
     }
