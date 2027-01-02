@@ -20,6 +20,7 @@ mod opaque;
 mod q20t;
 mod q4_0;
 pub mod q4_0_dot;
+mod q4_1;
 mod q4_k_zip;
 mod q5_k_zip;
 mod q6_k_zip;
@@ -34,6 +35,7 @@ pub use helpers::{CrumbReader, CrumbWriter, NibbleReader, NibbleWriter};
 pub use iq2_s::{IQ2_S, IQ2SF};
 pub use opaque::{ggml_extractors, ggml_formats};
 pub use q4_0::Q4_0;
+pub use q4_1::{Q4_1, Q4_1F};
 pub use q8_0::{Q8_0, Q8_0F};
 pub use q8_1::Q8_1;
 pub use q20t::{BaseQ2_0_T, Q2_0_T};
@@ -221,6 +223,9 @@ pub struct PackedBlockQuantFormat {
     pub scales_at_end: bool,
     /// Codes by groups of four `k` for integer dot products, see [`q4_0_dot`].
     pub by_groups: bool,
+    /// Groups for kernels that put the codes of several blocks on one scale: these blocks have
+    /// their scales first, then their codes.
+    pub one_scale: bool,
 }
 
 impl PartialEq for PackedBlockQuantFormat {
@@ -230,6 +235,7 @@ impl PartialEq for PackedBlockQuantFormat {
             && self.zip == other.zip
             && self.scales_at_end == other.scales_at_end
             && self.by_groups == other.by_groups
+            && self.one_scale == other.one_scale
     }
 }
 
@@ -247,6 +253,9 @@ impl Display for PackedBlockQuantFormat {
         if self.by_groups {
             write!(f, "G4")?;
         }
+        if self.one_scale {
+            write!(f, "C{}", q4_0_dot::CHUNK)?;
+        }
         Ok(())
     }
 }
@@ -259,12 +268,24 @@ impl Debug for PackedBlockQuantFormat {
 
 impl PackedBlockQuantFormat {
     pub fn new(bq: &dyn BlockQuant, r: usize, zip: usize, scales_at_end: bool) -> Self {
-        PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end, by_groups: false }
+        PackedBlockQuantFormat {
+            bq: clone_box(bq),
+            r,
+            zip,
+            scales_at_end,
+            by_groups: false,
+            one_scale: false,
+        }
     }
 
     /// The layout of [`q4_0_dot`], for Q4_0 only.
     pub fn by_groups(bq: &q4_0::BaseQ4_0, r: usize) -> Self {
         PackedBlockQuantFormat { by_groups: true, ..Self::new(bq, r, 0, false) }
+    }
+
+    /// The same, for kernels that put the codes of a chunk on one scale as they read them.
+    pub fn by_chunks(bq: &q4_0::BaseQ4_0, r: usize) -> Self {
+        PackedBlockQuantFormat { one_scale: true, ..Self::by_groups(bq, r) }
     }
 
     pub fn simulate_precision_loss(
@@ -285,6 +306,9 @@ impl PackedBlockQuantFormat {
 
 impl MMMInputFormat for PackedBlockQuantFormat {
     fn simulate_precision_loss(&self, tensor: Tensor) -> TractResult<Tensor> {
+        if self.one_scale {
+            return q4_0_dot::simulate_one_scale(tensor);
+        }
         let axis = tensor.rank() - 1;
         self.bq.simulate_precision_loss(tensor, axis)
     }
@@ -378,7 +402,7 @@ impl MMMInputFormat for PackedBlockQuantFormat {
     ) -> TractResult<()> {
         if self.by_groups {
             ensure!(slice.len() == data.fact.k);
-            return q4_0_dot::extract_row(self.r, data, mn, |k, x| slice[k] = f16::from_f32(x));
+            return q4_0_dot::extract_row(self, data, mn, |k, x| slice[k] = f16::from_f32(x));
         }
         self.bq.extract_at_mn_f16(data, mn, slice)
     }
@@ -391,7 +415,7 @@ impl MMMInputFormat for PackedBlockQuantFormat {
     ) -> TractResult<()> {
         if self.by_groups {
             ensure!(slice.len() == data.fact.k);
-            return q4_0_dot::extract_row(self.r, data, mn, |k, x| slice[k] = x);
+            return q4_0_dot::extract_row(self, data, mn, |k, x| slice[k] = x);
         }
         self.bq.extract_at_mn_f32(data, mn, slice)
     }
