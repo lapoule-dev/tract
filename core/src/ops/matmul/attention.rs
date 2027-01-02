@@ -5,6 +5,7 @@ use num_integer::Integer;
 use num_traits::One;
 use tract_linalg::mmm::{AsInputValue, FusedSpec, MMMInputValue, MatMatMul, Query};
 use tract_linalg::multithread::{current_executor_threads, par_jobs};
+use tract_linalg::strided_rows::StridedRows;
 
 use crate::internal::*;
 use crate::model::Rewriter;
@@ -194,6 +195,7 @@ impl EvalOp for OptAttention {
         let (gather, gather_packing) = pick(features, keys, rows)?;
         let (key_packer, query_packer) = &score.packings()[score_packing];
         let (value_packer, score_packer) = &gather.packings()[gather_packing];
+        let rows_packing = StridedRows::instead_of(&*gather, gather_packing);
         let step = score.nr().lcm(&gather.nr());
         let block = (block_bytes() / (keys * size_of::<f32>())).max(1).next_multiple_of(step);
         let blocks = rows.div_ceil(block);
@@ -307,7 +309,15 @@ impl EvalOp for OptAttention {
                 let shape = [rows, keys];
                 let strides = [keys as isize, 1];
                 let view = TensorView::from_bytes(scores, 0, &shape, &strides)?;
-                let packed = score_packer.prepare_one_view(&view, 1, 0)?;
+                let (packed, gather_packing) = match rows_packing {
+                    Some((packing, format)) => {
+                        // SAFETY: `scores` outlives the product below, and nothing writes to it
+                        // meanwhile.
+                        let rows = unsafe { format.rows_from_view(&view, 1, 0)? };
+                        (Box::new(rows) as Box<dyn MMMInputValue>, packing)
+                    }
+                    None => (score_packer.prepare_one_view(&view, 1, 0)?, gather_packing),
+                };
                 // SAFETY: the operands are packed for this kernel, and the store is the one of this
                 // job.
                 unsafe {
