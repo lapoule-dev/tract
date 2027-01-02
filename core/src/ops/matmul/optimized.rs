@@ -94,6 +94,8 @@ pub enum ProtoFusedSpec {
     /// `max(x as f32 * scale + offset, floor)`, all of them inputs, the offset along n.
     Dequantize {
         scale: Option<usize>,
+        /// A scale for each column, in place of `scale`.
+        scales: Option<(usize, MapOutputAxisToInput)>,
         offset: Option<(usize, MapOutputAxisToInput)>,
         floor: Option<usize>,
     },
@@ -118,10 +120,11 @@ impl ProtoFusedSpec {
             AddRowColProducts(_, _) => "add_row_col_product".to_string(),
             AddUnicast(_, _, _) => "add_to_matrix".to_string(),
             Scaler(s) => format!("scale({})", 1f32 * *s),
-            Dequantize { scale, offset, floor } => {
+            Dequantize { scale, scales, offset, floor } => {
                 let steps = [
                     Some("dequantize"),
                     scale.as_ref().map(|_| "scale"),
+                    scales.as_ref().map(|_| "colScale"),
                     offset.as_ref().map(|_| "offset"),
                     floor.as_ref().map(|_| "floor"),
                 ];
@@ -198,15 +201,17 @@ impl ProtoFusedSpec {
                 FusedSpec::AddUnicast(store.wrap_read(&view))
             },
             ProtoFusedSpec::Scaler(scaler) => scaler.as_fused_spec(),
-            ProtoFusedSpec::Dequantize { scale, offset, floor } => {
-                let offset = offset.as_ref().map(|(v, map)| {
-                    let mut v = inputs[*v].view();
-                    // SAFETY: `output_coords` is in the output, whose axes `map` sends to those of
-                    // the input.
-                    unsafe { map.translate_view(output_coords, &mut v) };
-                    v
+            ProtoFusedSpec::Dequantize { scale, scales, offset, floor } => {
+                let [scales, offset] = [scales, offset].map(|by_col| {
+                    by_col.as_ref().map(|(v, map)| {
+                        let mut v = inputs[*v].view();
+                        // SAFETY: `output_coords` is in the output, whose axes `map` sends to those
+                        // of the input.
+                        unsafe { map.translate_view(output_coords, &mut v) };
+                        v
+                    })
                 });
-                dequantize_spec(inputs, *scale, offset, *floor)
+                dequantize_spec(inputs, *scale, scales, offset, *floor)
             }
             ProtoFusedSpec::Store(oss) => unsafe {
                 let mut view = output.view_offsetting_mut_unchecked(output_coords);
@@ -273,9 +278,10 @@ impl ProtoFusedSpec {
                 FusedSpec::AddUnicast(store.wrap_read(&view))
             },
             ProtoFusedSpec::Scaler(scaler) => scaler.as_fused_spec(),
-            ProtoFusedSpec::Dequantize { scale, offset, floor } => {
-                let offset = offset.as_ref().map(|(v, _)| inputs[*v].view());
-                dequantize_spec(inputs, *scale, offset, *floor)
+            ProtoFusedSpec::Dequantize { scale, scales, offset, floor } => {
+                let [scales, offset] =
+                    [scales, offset].map(|by_col| by_col.as_ref().map(|(v, _)| inputs[*v].view()));
+                dequantize_spec(inputs, *scale, scales, offset, *floor)
             }
             ProtoFusedSpec::Store(oss) => unsafe {
                 FusedSpec::Store(oss[mode].wrap(&mut output.view_mut()))
@@ -328,9 +334,10 @@ impl ProtoFusedSpec {
                 ensure!(inputs[*row].datum_type.is_number());
                 ensure!(inputs[*col].datum_type.is_number());
             }
-            Dequantize { scale, offset, floor } => {
-                let offset = offset.as_ref().map(|(v, _)| *v);
-                for v in [*scale, offset, *floor].into_iter().flatten() {
+            Dequantize { scale, scales, offset, floor } => {
+                let [scales, offset] =
+                    [scales, offset].map(|by_col| by_col.as_ref().map(|(v, _)| *v));
+                for v in [*scale, scales, offset, *floor].into_iter().flatten() {
                     ensure!(inputs[v].datum_type == f32::datum_type());
                 }
             }
@@ -362,8 +369,9 @@ impl ProtoFusedSpec {
             BinPerRow(_, _, map) | BinPerCol(_, _, map) | AddUnicast(_, _, map) => {
                 out.extend(map.0.iter().map(|(c, _)| *c));
             }
-            Dequantize { offset, .. } => {
-                out.extend(offset.iter().flat_map(|(_, map)| map.0.iter().map(|(c, _)| *c)))
+            Dequantize { scales, offset, .. } => {
+                let by_col = scales.iter().chain(offset);
+                out.extend(by_col.flat_map(|(_, map)| map.0.iter().map(|(c, _)| *c)))
             }
             BinScalar(..) | Scaler(..) | AddRowColProducts(_, _) | LeakyRelu(_) | Store(..) => {}
         }
@@ -380,8 +388,8 @@ impl ProtoFusedSpec {
             BinPerRow(_, _, map) | BinPerCol(_, _, map) | AddUnicast(_, _, map) => {
                 map.rm_c_axis(axis)
             }
-            Dequantize { offset, .. } => {
-                if let Some((_, map)) = offset {
+            Dequantize { scales, offset, .. } => {
+                for (_, map) in scales.iter_mut().chain(offset) {
                     map.rm_c_axis(axis)
                 }
             }
@@ -397,12 +405,18 @@ impl ProtoFusedSpec {
 fn dequantize_spec<'t>(
     inputs: &[TValue],
     scale: Option<usize>,
+    scales: Option<TensorView<'t>>,
     offset: Option<TensorView<'t>>,
     floor: Option<usize>,
 ) -> FusedSpec<'t> {
     // SAFETY: the scale and the floor were checked to be f32 scalars when they were fused.
     let scalar = |ix: usize| unsafe { inputs[ix].as_slice_unchecked::<f32>()[0] };
-    FusedSpec::Dequantize { scale: scale.map_or(1., scalar), offset, floor: floor.map(scalar) }
+    FusedSpec::Dequantize {
+        scale: scale.map_or(1., scalar),
+        scales,
+        offset,
+        floor: floor.map(scalar),
+    }
 }
 
 fn rm_store_c_axis(oss: &mut OutputStoreSpec, axis: usize) {
@@ -766,12 +780,18 @@ impl TypedOp for OptMatMul {
             && self.c_fact.datum_type == i32::datum_type()
             && self.mmm.iter().all(|mmm| {
                 mmm.internal_type() == i32::datum_type()
-                    && mmm.can_fuse(&FusedSpec::Dequantize { scale: 1., offset: None, floor: None })
+                    && mmm.can_fuse(&FusedSpec::Dequantize {
+                        scale: 1.,
+                        scales: None,
+                        offset: None,
+                        floor: None,
+                    })
             })
             && let Some(ProtoFusedSpec::Store(stores)) = self.micro_ops.last()
             && stores.iter().all(|s| matches!(s, OutputStoreSpec::View { .. }))
         {
-            let dequantize = ProtoFusedSpec::Dequantize { scale: None, offset: None, floor: None };
+            let dequantize =
+                ProtoFusedSpec::Dequantize { scale: None, scales: None, offset: None, floor: None };
             return self.fuse_op(model, node, patch, vec![dequantize], &[]);
         }
         if let Some(cast_to) = succ.op_as::<ops::cast::Cast>().map(|cast| cast.to)
@@ -1060,8 +1080,9 @@ impl OptMatMul {
                     }
                     AddUnicast(s, v, m) => AddUnicast(*s, remap[*v].unwrap(), m.clone()),
                     Scaler(s) => Scaler(*s),
-                    Dequantize { scale, offset, floor } => Dequantize {
+                    Dequantize { scale, scales, offset, floor } => Dequantize {
                         scale: scale.map(|v| remap[v].unwrap()),
+                        scales: scales.as_ref().map(|(v, m)| (remap[*v].unwrap(), m.clone())),
                         offset: offset.as_ref().map(|(v, m)| (remap[*v].unwrap(), m.clone())),
                         floor: floor.map(|v| remap[v].unwrap()),
                     },
@@ -1087,8 +1108,9 @@ impl OptMatMul {
             .filter(|o| matches!(o, ProtoFusedSpec::Dequantize { .. }))
     }
 
-    /// Takes in the scale, the offset along n or the floor that `succ` applies to dequantized
-    /// items, in that order, or a chain of them.
+    /// Takes in the scale, a single one or one for each column, the offset along n or the floor that
+    /// `succ` applies to dequantized items, in that order, or a chain of them. A reshape of the rows
+    /// before `succ` goes after the product.
     fn fuse_in_dequantize(
         &self,
         model: &TypedModel,
@@ -1096,9 +1118,24 @@ impl OptMatMul {
         succ: &TypedNode,
     ) -> TractResult<Option<TypedModelPatch>> {
         use crate::ops::binary::{OptBinByScalar, OptBinChain, OptBinUnicast, TypedBinOp};
-        rule_if_some!(ProtoFusedSpec::Dequantize { scale, offset, floor } = self.dequantize());
-        let (mut scale, mut offset, mut floor) = (*scale, offset.clone(), *floor);
-        let slot = node.outputs[0].successors[0].slot;
+        rule_if_some!(
+            ProtoFusedSpec::Dequantize { scale, scales, offset, floor } = self.dequantize()
+        );
+        let (mut scale, mut floor) = (*scale, *floor);
+        let (mut scales, mut offset) = (scales.clone(), offset.clone());
+        let mut slot = node.outputs[0].successors[0].slot;
+        let mut succ = succ;
+        let reshape = succ.op_as::<IntoShape>();
+        if let Some(reshape) = reshape {
+            rule_if!(reshape.strides == Tensor::natural_strides(&reshape.dims));
+            rule_if!(self.c_n_axis == Some(self.c_fact.rank() - 1));
+            rule_if!(reshape.dims.last().map(|d| d.to_dim()).as_ref() == self.c_fact.shape.last());
+            rule_if!(!model.output_outlets()?.contains(&succ.id.into()));
+            rule_if_let!([next] = &*succ.outputs[0].successors);
+            slot = next.slot;
+            succ = model.node(next.node);
+        }
+        let shape = model.outlet_fact(succ.inputs[slot])?.shape.clone();
         let steps: TVec<(BinOp, OutletId)> = if let Some(chain) = succ.op_as::<OptBinChain>() {
             rule_if!(slot == 0);
             chain.steps.iter().map(|s| s.linalg_op).zip(succ.inputs[1..].iter().copied()).collect()
@@ -1115,27 +1152,36 @@ impl OptMatMul {
             rule_if_some!(binop = binop);
             tvec!((binop, succ.inputs[1 - slot]))
         };
-        rule_if!(succ.outputs[0].fact.shape == self.c_fact.shape);
+        rule_if!(succ.outputs[0].fact.shape == shape);
+        let n_axis = if reshape.is_some() { Some(shape.rank() - 1) } else { self.c_n_axis };
         let mut others = tvec!();
         for (binop, other) in steps {
             let fact = model.outlet_fact(other)?;
-            rule_if!(fact.datum_type == f32::datum_type() && other.node != node.id);
+            rule_if!(fact.datum_type == f32::datum_type() && other != succ.inputs[slot]);
             let input = node.inputs.len() + others.len();
             let is_scalar = fact.shape.volume().is_one();
+            let by_col = n_axis.filter(|&axis| {
+                fact.shape.rank() == shape.rank()
+                    && fact.shape[axis] == shape[axis]
+                    && fact.shape[axis] == fact.shape.volume()
+            });
+            let by_col = by_col.zip(self.c_n_axis);
+            let by_col =
+                by_col.map(|(axis, c_axis)| (input, MapOutputAxisToInput(tvec!((c_axis, axis)))));
             match binop {
-                BinOp::Mul if is_scalar => {
-                    rule_if!(scale.is_none() && offset.is_none() && floor.is_none());
-                    scale = Some(input);
+                BinOp::Mul => {
+                    let first = scale.is_none() && scales.is_none();
+                    rule_if!(first && offset.is_none() && floor.is_none());
+                    if is_scalar {
+                        scale = Some(input);
+                    } else {
+                        rule_if!(by_col.is_some());
+                        scales = by_col;
+                    }
                 }
                 BinOp::Add => {
-                    rule_if!(offset.is_none() && floor.is_none());
-                    rule_if_some!(axis = self.c_n_axis);
-                    rule_if!(
-                        fact.shape.rank() == self.c_fact.rank()
-                            && fact.shape[axis] == self.c_fact.shape[axis]
-                            && fact.shape[axis] == fact.shape.volume()
-                    );
-                    offset = Some((input, MapOutputAxisToInput(tvec!((axis, axis)))));
+                    rule_if!(offset.is_none() && floor.is_none() && by_col.is_some());
+                    offset = by_col;
                 }
                 BinOp::Max if is_scalar => {
                     rule_if!(floor.is_none());
@@ -1149,9 +1195,18 @@ impl OptMatMul {
         let others = patch.taps(model, &others)?;
         let mut new_op = self.clone();
         let dequantize = new_op.micro_ops.len() - 2;
-        new_op.micro_ops.remove(dequantize);
-        let spec = ProtoFusedSpec::Dequantize { scale, offset, floor };
-        new_op.fuse_op(model, node, patch, vec![spec], &others)
+        new_op.micro_ops[dequantize] = ProtoFusedSpec::Dequantize { scale, scales, offset, floor };
+        new_op.update_trivial_path();
+        let mut inputs = patch.taps(model, &node.inputs)?;
+        inputs.extend(others);
+        let output = if let Some(reshape) = reshape {
+            let product = patch.wire_node(&node.name, new_op, &inputs)?;
+            patch.wire_node(&succ.name, reshape.clone(), &product)?
+        } else {
+            patch.wire_node(&succ.name, new_op, &inputs)?
+        };
+        patch.shunt_outside(model, succ.id.into(), output[0])?;
+        Ok(Some(patch))
     }
 
     fn fuse_op(
@@ -1256,6 +1311,8 @@ mod tests {
         let mut model = TypedModel::default();
         let a = model.add_source("a", i8::fact([m, k]))?;
         let scale = model.add_source("scale", f32::fact([1, 1]))?;
+        let scales = (0..n).map(|i| 0.001 + i as f32 * 0.0001).collect::<Vec<_>>();
+        let scales = model.add_const("scales", Tensor::from_shape(&[1, n], &scales)?)?;
         let b = (0..k * n).map(|i| (i * 31 % 255) as i32 - 127).map(|x| x as i8);
         let b = model.add_const("b", Tensor::from_shape(&[k, n], &b.collect::<Vec<_>>())?)?;
         let bias = (0..bias_shape.iter().product::<usize>()).map(|i| (i % 200) as f32 * 3. - 250.);
@@ -1268,6 +1325,7 @@ mod tests {
         for name in floats {
             let (op, other) = match *name {
                 "mul" => (mul(), scale),
+                "mul by column" => (mul(), scales),
                 "add" => (add(), bias),
                 _ => (max(), floor),
             };
@@ -1286,6 +1344,8 @@ mod tests {
             (&["mul", "add"], 64, [1, N]),
             (&["mul", "add", "max"], 64, [1, N]),
             (&["mul", "add", "max"], 65, [1, N]),
+            (&["mul by column"], 64, [1, N]),
+            (&["mul by column", "add", "max"], 65, [1, N]),
             // Biases that are not along n.
             (&["mul", "add", "max"], 96, [96, 1]),
             (&["mul", "add", "max"], 64, [1, 1]),
@@ -1303,18 +1363,69 @@ mod tests {
             let optimized = model.into_optimized()?;
             let product = optimized.nodes.iter().find_map(|n| n.op_as::<OptMatMul>()).unwrap();
             let takes_it = product.mmm.iter().all(|mmm| {
-                mmm.can_fuse(&FusedSpec::Dequantize { scale: 1., offset: None, floor: None })
+                mmm.can_fuse(&FusedSpec::Dequantize {
+                    scale: 1.,
+                    scales: None,
+                    offset: None,
+                    floor: None,
+                })
             });
             ensure!(product.dequantize().is_some() == takes_it);
             fused += takes_it as usize;
-            if takes_it && bias_shape == [1, N] && floats.first().is_none_or(|f| *f == "mul") {
+            if takes_it
+                && bias_shape == [1, N]
+                && floats.first().is_none_or(|f| f.starts_with("mul"))
+            {
                 ensure!(!optimized.nodes.iter().any(|n| n.op.name().starts_with("OptBin")));
             }
             let found = optimized.into_runnable()?.run(inputs)?;
             found[0].close_enough(&expected[0], Approximation::Exact)?;
         }
         if tract_linalg::isa::native().has(tract_linalg::isa::Isa::X86_64AmxInt8) {
-            ensure!(fused == 11);
+            ensure!(fused == 13);
+        }
+        Ok(())
+    }
+
+    /// The rows of a product are often those of several axes, back to them before the floats.
+    #[test]
+    fn dequantization_is_fused_through_a_reshape_of_rows() -> TractResult<()> {
+        const M: usize = 64;
+        for (shape, fused) in
+            [(&[4, 16, N][..], true), (&[2, 2, 16, N], true), (&[M, 2, N / 2], false)]
+        {
+            let mut model = dequantized(&[], M, &[1, N])?;
+            let product = model.output_outlets()?[0];
+            let to = shape.iter().map(|d| d.to_dim()).collect();
+            let reshape = AxisOp::Reshape(0, tvec!(M.to_dim(), N.to_dim()), to);
+            let mut wire = model.wire_node("reshape", reshape, &[product])?[0];
+            let n = *shape.last().unwrap();
+            let mut by_column = vec![1; shape.len()];
+            *by_column.last_mut().unwrap() = n;
+            let scales = (0..n).map(|i| 0.001 + i as f32 * 0.0001).collect::<Vec<_>>();
+            let scales = Tensor::from_shape(&by_column, &scales)?.into_tvalue();
+            // The reshape would be moved after a constant.
+            let by_columns = model.add_source("by column", f32::fact(&by_column))?;
+            wire = model.wire_node("mul", mul(), &[wire, by_columns])?[0];
+            let bias = (0..n).map(|i| i as f32 - 20.).collect::<Vec<_>>();
+            let bias = model.add_const("biases", Tensor::from_shape(&by_column, &bias)?)?;
+            wire = model.wire_node("add", add(), &[wire, bias])?[0];
+            model.select_output_outlets(&[wire])?;
+            let a = (0..M * K).map(|i| ((i * 17 % 251) as i32 - 125) as i8).collect::<Vec<_>>();
+            let a = Tensor::from_shape(&[M, K], &a)?.into_tvalue();
+            let inputs = tvec!(a, tensor2(&[[0.0013f32]]).into_tvalue(), scales);
+            let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+            let optimized = model.into_optimized()?;
+            let product = optimized.nodes.iter().find_map(|n| n.op_as::<OptMatMul>()).unwrap();
+            let takes_them = matches!(
+                product.dequantize(),
+                Some(ProtoFusedSpec::Dequantize { scales: Some(_), offset: Some(_), .. })
+            );
+            if tract_linalg::isa::native().has(tract_linalg::isa::Isa::X86_64AmxInt8) {
+                ensure!(takes_them == fused);
+            }
+            let found = optimized.into_runnable()?.run(inputs)?;
+            found[0].close_enough(&expected[0], Approximation::Exact)?;
         }
         Ok(())
     }
