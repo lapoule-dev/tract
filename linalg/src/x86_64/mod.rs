@@ -111,6 +111,8 @@ pub mod add_run;
 pub mod amx;
 #[cfg(target_arch = "x86_64")]
 pub mod amx_bf16;
+#[cfg(tract_amx_int8)]
+pub mod amx_int8_wide;
 #[cfg(target_arch = "x86_64")]
 pub mod avxvnni;
 pub mod by_scalar;
@@ -128,7 +130,8 @@ pub mod min;
 #[cfg(target_arch = "x86_64")]
 pub mod pack;
 pub mod panel_extract;
-pub mod quantize;
+#[cfg(target_arch = "x86_64")]
+pub mod q40_dot;
 pub mod rms_norm;
 pub mod softmax;
 mod softmax_rows;
