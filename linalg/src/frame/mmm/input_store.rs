@@ -53,6 +53,11 @@ pub trait MMMInputFormat:
     fn k_stride_bytes(&self) -> Option<usize> {
         None
     }
+    /// Whether panels of this format are made on the fly only, by a [`super::PanelExtractor`]:
+    /// weights are not to be kept in it.
+    fn on_the_fly(&self) -> bool {
+        false
+    }
     fn extract_at_mn_f16(
         &self,
         data: &EagerPackedInput,

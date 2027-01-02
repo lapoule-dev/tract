@@ -44,7 +44,8 @@ pub(super) fn pack_weights(
     let m = input.len().checked_div(row_bytes).unwrap_or(0);
     let panel_bytes = blocks * weight_block_bytes(r);
     let panels = m.divceil(r);
-    let mut blob = unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * panels, 128)?) };
+    let mut blob =
+        unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * panels, 128)?) };
     blob.fill(0);
     for row in 0..m {
         let input = &input[row * row_bytes..][..row_bytes];
@@ -93,7 +94,7 @@ pub(super) fn extract_row(
 }
 
 /// Bytes of a block of `r` columns of activations: a scale in f32 for each, then 8 times the sum
-/// of each in i32, then the values, by groups of four `k`.
+/// of each in i32, then the values, by groups of four `k` or column after column.
 pub const fn activation_block_bytes(r: usize) -> usize {
     r * (4 + 4 + BLOCK)
 }
@@ -172,10 +173,11 @@ struct Source<T> {
 #[inline(always)]
 unsafe fn pack_activations<T: Activation>(
     src: &Source<T>,
-    r: usize,
+    format: &PackedQ8Activations,
     panels: Range<usize>,
     dst: *mut u8,
 ) {
+    let r = format.r;
     let mut values = [0f32; BLOCK];
     let mut quant = [0i8; BLOCK];
     let blocks = src.k.div_ceil(BLOCK);
@@ -195,6 +197,10 @@ unsafe fn pack_activations<T: Activation>(
                     let sum: i32 = quant.iter().map(|q| *q as i32).sum();
                     (dst as *mut f32).add(col).write(scale);
                     (dst as *mut i32).add(r + col).write(8 * sum);
+                    if format.by_columns {
+                        (dst.add(r * 8) as *mut [i8; BLOCK]).add(col).write(quant);
+                        continue;
+                    }
                     let groups = dst.add(r * 8) as *mut [i8; GROUP];
                     for (g, group) in quant.as_chunks::<GROUP>().0.iter().enumerate() {
                         groups.add(g * r + col).write(*group);
@@ -209,11 +215,11 @@ unsafe fn pack_activations<T: Activation>(
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn pack_activations_avx2<T: Activation>(
     src: &Source<T>,
-    r: usize,
+    format: &PackedQ8Activations,
     panels: Range<usize>,
     dst: *mut u8,
 ) {
-    unsafe { pack_activations(src, r, panels, dst) }
+    unsafe { pack_activations(src, format, panels, dst) }
 }
 
 /// Activations, in `dt`, rounded to 8 bits by blocks of 32 `k` of a column.
@@ -221,11 +227,17 @@ unsafe fn pack_activations_avx2<T: Activation>(
 pub struct PackedQ8Activations {
     pub dt: DatumType,
     pub r: usize,
+    /// Each column of a block in one piece, instead of the groups of all of them side by side.
+    pub by_columns: bool,
 }
 
 impl PackedQ8Activations {
     pub fn new(dt: DatumType, r: usize) -> Self {
-        PackedQ8Activations { dt, r }
+        PackedQ8Activations { dt, r, by_columns: false }
+    }
+
+    pub fn by_columns(dt: DatumType, r: usize) -> Self {
+        PackedQ8Activations { by_columns: true, ..Self::new(dt, r) }
     }
 
     unsafe fn pack<T: Activation + Datum>(
@@ -252,10 +264,10 @@ impl PackedQ8Activations {
                 && is_x86_feature_detected!("fma")
                 && is_x86_feature_detected!("f16c")
             {
-                pack_activations_avx2(&src, self.r, panels, dst);
+                pack_activations_avx2(&src, self, panels, dst);
                 return Ok(());
             }
-            pack_activations(&src, self.r, panels, dst);
+            pack_activations(&src, self, panels, dst);
             Ok(())
         })
     }
@@ -263,7 +275,8 @@ impl PackedQ8Activations {
 
 impl Display for PackedQ8Activations {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "PackedQ8Activations[{:?},{}]", self.dt, self.r)
+        let order = if self.by_columns { ",columns" } else { "" };
+        write!(f, "PackedQ8Activations[{:?},{}{order}]", self.dt, self.r)
     }
 }
 
@@ -351,24 +364,32 @@ impl MMMInputFormat for PackedQ8Activations {
 pub const F32: usize = 1;
 pub const F16: usize = 2;
 
-/// Declares them on a kernel.
+/// Declares them on a kernel that reads the weights as they are kept.
 pub fn with_packings<const MR: usize, const NR: usize>(
     k: crate::mmm::DynKernel<MR, NR, f32>,
     dt: DatumType,
 ) -> crate::mmm::DynKernel<MR, NR, f32> {
-    let mut k = k.with_packing(
-        PackedBlockQuantFormat::by_groups(&Q4_0, MR),
-        PackedQ8Activations::new(dt, NR),
-    );
+    let weights = PackedBlockQuantFormat::by_groups(&Q4_0, MR);
+    with_weights(k, weights, PackedQ8Activations::new(dt, NR))
+}
+
+/// Declares one of them on a kernel that is not picked unless asked for.
+pub fn with_weights<const MR: usize, const NR: usize>(
+    k: crate::mmm::DynKernel<MR, NR, f32>,
+    weights: impl MMMInputFormat,
+    activations: PackedQ8Activations,
+) -> crate::mmm::DynKernel<MR, NR, f32> {
+    let mut k = k.with_packing(weights, activations);
     k.selectable = |packing| packing != 0 && crate::knobs::TRACT_Q40_INT8.get();
     k
 }
 
-/// Runs a kernel of the family: `block` adds the product of one block to the accumulators.
+/// Runs a kernel of the family: `add_blocks` adds the products of some blocks to the accumulators,
+/// for as many of the first columns as it is told at least.
 #[inline(always)]
 pub unsafe fn run<const MR: usize, const NR: usize>(
     mut op: *const crate::mmm::FusedKerSpec<f32>,
-    add_blocks: impl Fn(*const u8, *const u8, usize, &mut [[f32; NR]; MR]),
+    add_blocks: impl Fn(*const u8, *const u8, usize, usize, &mut [[f32; NR]; MR]),
 ) -> isize {
     use crate::mmm::FusedKerSpec;
     let mut ab = [[0f32; NR]; MR];
@@ -376,8 +397,21 @@ pub unsafe fn run<const MR: usize, const NR: usize>(
         loop {
             match *op {
                 FusedKerSpec::Done => return 0,
-                FusedKerSpec::AddMatMul { k, pa, pb, packing: F32 | F16 } => {
-                    add_blocks(pa, pb, k.div_ceil(BLOCK), &mut ab)
+                FusedKerSpec::AddMatMul { k, pa, pb, packing }
+                    if matches!(packing & 0xffff, F32 | F16) =>
+                {
+                    // See `MatMatMulKer::live_cols`.
+                    let live = match packing >> 16 {
+                        0 => NR,
+                        live => live,
+                    };
+                    add_blocks(pa, pb, k.div_ceil(BLOCK), live, &mut ab)
+                }
+                FusedKerSpec::AddMatMul { k, pa, pb, packing } if packing >> 16 != 0 => {
+                    let all = FusedKerSpec::AddMatMul { k, pa, pb, packing: packing & 0xffff };
+                    if crate::generic::mmm::apply(&mut ab, &all) != 0 {
+                        return 1;
+                    }
                 }
                 _ => {
                     if crate::generic::mmm::apply(&mut ab, &*op) != 0 {
